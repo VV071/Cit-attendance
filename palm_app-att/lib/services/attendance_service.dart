@@ -9,7 +9,9 @@ import '../models/attendance_record.dart';
 import '../models/attendance_session.dart';
 import '../services/hand_detector.dart';
 import 'location_service.dart';
+import 'timetable_service.dart';
 import 'wifi_scan_service.dart';
+import 'wire_codec.dart';
 
 /// Everything the attendance FLOW does client-side (spec §5). The client only
 /// gathers evidence and calls the server — it never decides pass/fail. All
@@ -26,18 +28,41 @@ class AttendanceService {
   /// Finds the open session for a section, or null. Read-only; the server still
   /// re-checks the window on submit (this is a UX convenience only, spec §5.2).
   Future<AttendanceSession?> openSessionFor(String section) async {
+    // "CSE-F" and "F" name the same section. Students carry the "CSE-<letter>"
+    // spelling; year-3 sessions are written under the bare letter (the server
+    // normalizes before building any path). A plain equality query on the
+    // student's own string therefore matched NOTHING — the advisor's session
+    // was open and the student was still told "no open session".
+    //
+    // Query BOTH spellings. `whereIn` is one round trip, and the two values are
+    // identical when the section is already bare.
+    final wanted = <String>{
+      section,
+      TimetableService.normalizeSectionId(section),
+    }.toList();
+
     final snap = await _firestore
         .collection('attendance_sessions')
-        .where('section', isEqualTo: section)
+        .where('section', whereIn: wanted)
         .where('status', isEqualTo: 'open')
-        .limit(1)
         .get();
     if (snap.docs.isEmpty) return null;
-    final s = AttendanceSession.fromFirestore(snap.docs.first.data(), snap.docs.first.id);
-    return s.isOpen ? s : null;
+
+    // Several may come back (a stale one that was never closed, plus the live
+    // one), so pick the first that is genuinely still inside its window rather
+    // than whichever Firestore happened to return first.
+    for (final d in snap.docs) {
+      final s = AttendanceSession.fromFirestore(d.data(), d.id);
+      if (s.isOpen) return s;
+    }
+    return null;
   }
 
-  /// Single-use replay-protection token from the server (spec §5.3).
+  /// Single-use replay-protection token from the server (spec §5.3) — LEGACY.
+  /// The live submit flow no longer calls this (see `submit`'s
+  /// `idempotencyKey`, generated locally); kept only so a server still on the
+  /// old protocol, or a caller that explicitly wants the nonce path, keeps
+  /// working.
   Future<String> requestNonce() async {
     final res = await _functions.httpsCallable('requestNonce').call();
     return (res.data as Map)['nonce'] as String;
@@ -45,9 +70,16 @@ class AttendanceService {
 
   /// Submit the gathered evidence. Returns the server's decision — the client
   /// renders it, it does not compute it.
+  ///
+  /// Sends the packed wire format (int8+scale embedding, raw-byte Wi-Fi scan
+  /// — BUILD BRIEF §1.2/§1.3): ~0.5 KB versus ~2.5 KB as plain JSON. Replay
+  /// protection no longer needs a pre-flight nonce fetch — `idempotencyKey`
+  /// is generated locally and the server enforces freshness via the session
+  /// window, one-record-per-student-per-session, and a captured-payload
+  /// reuse check (§1.4).
   Future<AttendanceDecision> submit({
     required String sessionId,
-    required String nonce,
+    required String idempotencyKey,
     required Float32List probeEmbedding,
     required HandSide handSide,
     required List<WifiAccessPointInfo> wifi,
@@ -59,10 +91,10 @@ class AttendanceService {
   }) async {
     final res = await _functions.httpsCallable('submitAttendance').call({
       'session_id': sessionId,
-      'nonce': nonce,
-      'probe_embedding': probeEmbedding.toList(),
+      'idempotency_key': idempotencyKey,
+      'embedding_packed': WireCodec.packEmbeddingInt8(probeEmbedding),
       'hand_side': handSide.label,
-      'wifi_scan': wifi.map((a) => a.toPayload()).toList(),
+      'wifi_packed': WireCodec.packWifiScan(wifi),
       'gps': gps?.toPayload(),
       'is_mock_location': isMockLocation,
       'device_id': deviceId,
@@ -145,6 +177,10 @@ class AttendanceDecision {
           'Palm attendance is not enabled for your section. Your advisor will '
               'mark attendance manually.',
         'invalid_nonce' => 'Session expired — please try again.',
+        'replayed_capture' =>
+          'This scan was already used. Please scan your palm again.',
+        'wifi_dominant_ap_missing' =>
+          "You don't appear to be in the classroom. Move inside and try again.",
         _ => 'Attendance could not be verified.',
       };
 }

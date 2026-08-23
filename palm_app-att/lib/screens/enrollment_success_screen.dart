@@ -35,6 +35,13 @@ class _EnrollmentSuccessScreenState
   bool _saved = false;
   String? _error;
 
+  /// False when the four passes were all captured under effectively the same
+  /// light. Surfaced to the student rather than stored silently: a
+  /// single-condition template is why "enrolled here, verified there" fails,
+  /// and they are the only person who can fix it (by re-enrolling somewhere
+  /// with more light variation).
+  bool _spreadOk = true;
+
   /// Route arguments, read ONCE in didChangeDependencies — see the same field
   /// on CaptureScreen for why calling `ModalRoute.of(context)` from the
   /// post-frame callback below is what trips
@@ -131,10 +138,15 @@ class _EnrollmentSuccessScreenState
       );
 
       await svc.saveProfile(profile);
+      // Enrolment writes over the network; the student can back out of this
+      // screen while it is in flight. Driving the animation controllers below
+      // after that would throw on a disposed ticker, not just fail silently.
+      if (!mounted) return;
 
       setState(() {
         _saving = false;
         _saved = true;
+        _spreadOk = spreadOk;
       });
 
       // Play animations
@@ -144,6 +156,7 @@ class _EnrollmentSuccessScreenState
       // Invalidate profile cache
       ref.invalidate(studentProfileProvider);
     } catch (e) {
+      if (!mounted) return;
       setState(() {
         _saving = false;
         _error = e.toString();
@@ -274,6 +287,42 @@ class _EnrollmentSuccessScreenState
                         )
                             .animate()
                             .fadeIn(delay: 500.ms, duration: 400.ms),
+
+                        // The one thing worth interrupting the celebration for.
+                        // Four templates captured under one light are worth no
+                        // more than one, and the student finds out the hard way
+                        // — a scan that fails in a different room — unless we
+                        // say so here.
+                        if (!_spreadOk) ...[
+                          const SizedBox(height: AppTheme.spacingMd),
+                          Container(
+                            padding: const EdgeInsets.all(AppTheme.spacingMd),
+                            decoration: BoxDecoration(
+                              color: AppTheme.warningAmber.withOpacity(0.12),
+                              borderRadius: BorderRadius.circular(12),
+                              border: Border.all(
+                                  color: AppTheme.warningAmber.withOpacity(0.4)),
+                            ),
+                            child: Column(
+                              children: [
+                                const Icon(Icons.wb_incandescent_outlined,
+                                    color: AppTheme.warningAmber, size: 20),
+                                const SizedBox(height: 6),
+                                Text(
+                                  'All your scans were taken in similar light. '
+                                  'Your palm may not be recognised in a '
+                                  'noticeably brighter or darker room.\n\n'
+                                  'Re-enrol when you can move between a bright '
+                                  'and a shaded spot — it makes recognition far '
+                                  'more reliable.',
+                                  textAlign: TextAlign.center,
+                                  style: AppTheme.bodySmall
+                                      .copyWith(color: AppTheme.warningAmber),
+                                ),
+                              ],
+                            ),
+                          ).animate().fadeIn(delay: 600.ms, duration: 400.ms),
+                        ],
 
                         const SizedBox(height: AppTheme.spacingXl),
 

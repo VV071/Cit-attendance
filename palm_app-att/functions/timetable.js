@@ -39,6 +39,29 @@ export function campusNow(nowMs = Date.now()) {
 }
 
 /**
+ * "F" and "CSE-F" name the SAME section. `sections/{id}` (and everything
+ * under it — timetable, day_plans, venue_overrides, staff_substitutions,
+ * attendance_sessions) is keyed on the bare letter, but `students.section` and
+ * `staff.sections` / `staff.advisor_of` were populated earlier, before that
+ * collection existed, in the "CSE-<letter>" form. Without normalizing, a
+ * student carrying "CSE-F" would never resolve to `sections/F`, the year-3
+ * gate would silently read as "not year 3", and every path built from that id
+ * (timetable lookups, day plans, venue overrides) would point at a document
+ * that never existed — even after an advisor correctly set up "F".
+ *
+ * Every function below that builds a Firestore path or authorises against a
+ * section id normalizes through this FIRST, so it does not matter which
+ * spelling the caller happens to be holding. If more departments are added
+ * later, this still works: it takes whatever follows the LAST hyphen.
+ */
+export function normalizeSectionId(id) {
+  if (!id) return id;
+  const s = String(id).trim();
+  const i = s.lastIndexOf("-");
+  return (i === -1 ? s : s.slice(i + 1)).toUpperCase();
+}
+
+/**
  * The section document, or null. This is the ONLY place a year is established.
  *
  * Returns null rather than throwing when the section does not exist, because a
@@ -47,8 +70,9 @@ export function campusNow(nowMs = Date.now()) {
  */
 export async function loadSection(db, sectionId) {
   if (!sectionId) return null;
+  const id = normalizeSectionId(sectionId);
   try {
-    const snap = await db.doc(`sections/${sectionId}`).get();
+    const snap = await db.doc(`sections/${id}`).get();
     return snap.exists ? { id: snap.id, ...snap.data() } : null;
   } catch (_) {
     return null;
@@ -129,6 +153,7 @@ export function periodByNo(template, periodNo) {
  * `reads` may be a transaction (tx.get) or the db itself; both expose .get().
  */
 export async function resolveVenue(db, { sectionId, date, periodNo, studentId, weekday }, reads = null) {
+  sectionId = normalizeSectionId(sectionId);
   const get = async (path) => {
     const ref = db.doc(path);
     const snap = reads ? await reads.get(ref) : await ref.get();
@@ -160,6 +185,7 @@ export async function resolveVenue(db, { sectionId, date, periodNo, studentId, w
 
 /** Who is allowed to open (section, date, period): timetabled staff, advisor, or recorded substitute. */
 export async function resolveAuthorisedOpeners(db, { sectionId, date, periodNo, weekday, section }) {
+  sectionId = normalizeSectionId(sectionId);
   const out = new Set();
   if (section?.advisor_uid) out.add(section.advisor_uid);
 
@@ -255,6 +281,7 @@ export function matchWifiProfile(fingerprint, scan, opts = {}) {
  * client scans and sends what it sees; the server alone compares.
  */
 export async function buildDayPlan(db, { sectionId, date }) {
+  sectionId = normalizeSectionId(sectionId);
   const section = await loadSection(db, sectionId);
   if (!isYear3Section(section)) return null;
 
@@ -313,6 +340,7 @@ export async function buildDayPlan(db, { sectionId, date }) {
 
 /** Write the day plan, bumping `version` so clients can cheaply detect staleness. */
 export async function regenerateDayPlan(db, { sectionId, date }) {
+  sectionId = normalizeSectionId(sectionId);
   const plan = await buildDayPlan(db, { sectionId, date });
   if (!plan) return null;
   const ref = db.doc(`day_plans/${sectionId}_${date}`);

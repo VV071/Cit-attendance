@@ -97,15 +97,28 @@ class PalmRoi {
   /// palm is off-screen and its position is a guess, not a measurement.
   final int palmPointsInFrame;
 
-  /// True when the whole palm is really in shot: every palm landmark measured
-  /// rather than extrapolated, and the crop essentially unclipped.
+  /// True when the whole palm is really in shot: essentially all palm landmarks
+  /// measured rather than extrapolated, and the crop mostly unclipped.
   bool get isFullyVisible =>
-      palmPointsInFrame == 7 && insideFraction >= minInsideFraction;
+      palmPointsInFrame >= minPalmPointsInFrame &&
+      insideFraction >= minInsideFraction;
 
-  /// A few percent of clipping is normal at the frame edge and harmless — the
-  /// training pipeline clips too. A crop missing a tenth of its area is not a
-  /// palm picture any more.
-  static const double minInsideFraction = 0.90;
+  /// The ROI square is 2.2x the wrist->middle_mcp span, so a palm that visually
+  /// fills the on-screen ring already has a crop square reaching well past it.
+  /// At 0.90 that meant a correctly-placed palm was rejected for normal edge
+  /// clipping, which is what made capture feel like it never accepted anything.
+  ///
+  /// 0.75 still does the job this gate exists for: the finger-only sliver case
+  /// it was written to stop clips far harder than this (typically under 0.5),
+  /// because its centre lands outside the frame entirely.
+  static const double minInsideFraction = 0.75;
+
+  /// How many of the 7 palm landmarks must be genuinely inside the frame.
+  ///
+  /// 6, not all 7 — one knuckle a few pixels past the edge is a normal, usable
+  /// frame. A finger-only frame, where MediaPipe extrapolates the wrist and
+  /// knuckles off-screen, leaves far fewer than 6 measured and is still caught.
+  static const int minPalmPointsInFrame = 6;
 }
 
 /// One MediaPipe hand landmark, normalised to the detector's processed image
@@ -211,10 +224,20 @@ class MediaPipeHandDetector implements HandDetector {
 
   /// Ratio by which the tip→wrist distance must exceed the PIP→wrist distance
   /// for a finger to count as extended.
-  static const double extendedRatio = 1.15;
+  ///
+  /// 1.08, not 1.15. At 1.15 a finger had to be almost perfectly straight to
+  /// count, and combined with the 4-of-4 rule below that made a normally-open
+  /// palm read as "not open" on most frames — the palm was plainly inside the
+  /// ring and the app just kept saying "spread your fingers".
+  static const double extendedRatio = 1.08;
 
   /// How many of the 4 non-thumb fingers must be extended for an open palm.
-  static const int minExtendedFingers = 4;
+  ///
+  /// 3 of 4, not 4 of 4. Requiring all four meant one naturally-curled pinky —
+  /// or one mis-tracked landmark on a single frame — rejected the whole frame.
+  /// A fist still fails comfortably (0-1 extended); this only stops demanding a
+  /// posed, splayed hand that nobody holds naturally.
+  static const int minExtendedFingers = 3;
 
   // ── Detector tuning ───────────────────────────────────────────────────────
   //

@@ -51,12 +51,22 @@ class QualityGate {
   /// lever: it does not make a dark frame usable, it just stops us saying so,
   /// and the embedding is computed either way. A refusal the student can act on
   /// ("find better light") is worth more than a scan that will not match.
+  ///
+  /// [minCenterScore] 0.25, was 0.55. This gate is only a brightness RATIO —
+  /// see [_centerScore], which maps `centre/overall` through
+  /// `(ratio - 0.7) / 0.7`. Reaching 0.55 therefore demanded the centre be ~8.5%
+  /// brighter than the frame as a whole, which happens only when the palm is lit
+  /// against a DARKER background. Against a white wall, a window, or simply even
+  /// classroom light the ratio sits near 1.0, scoring ~0.43 — so a perfectly
+  /// centred palm was told "Center your palm in the ring", over and over, with
+  /// nothing the student could do about it. At 0.25 an empty or palm-less frame
+  /// still fails; a centred palm no longer depends on the background being dark.
   const QualityGate({
     this.minBrightness = 40,
     this.saturationLevel = 250,
     this.maxBlowoutFraction = 0.025,
     this.minSharpness = 8.0,
-    this.minCenterScore = 0.55,
+    this.minCenterScore = 0.25,
   });
 
   // ── Low light: the app does NOT drive the camera ──────────────────────────

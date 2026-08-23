@@ -495,8 +495,28 @@ class CaptureController {
   bool _varyPose = false;
   double? _baselineSize; // mean roi.halfWFrac of accepted pass-1 frames
   double? _baselineRatio; // mean roi.poseRatio of accepted pass-1 frames
+  double? _baselineLuma; // mean accepted-frame luma of pass 1
   final List<double> _passSizes = [];
   final List<double> _passRatios = [];
+
+  /// When the current pass's LIGHTING requirement started being unmet.
+  ///
+  /// The gate must push hard but must never trap someone whose room simply
+  /// cannot produce the required change — the brief is explicit that an
+  /// unachievable spread is stored and FLAGGED, not refused for ever. After
+  /// [_lightGracePeriod] of not meeting it, the pass proceeds and the record
+  /// carries template_spread_ok: false.
+  DateTime? _lightWaitStartedAt;
+  static const _lightGracePeriod = Duration(seconds: 25);
+
+  /// How far the mean luma must move from the pass-1 baseline for a pass to
+  /// count as "different light".
+  ///
+  /// 12 per pass, in opposite directions for the brighter/dimmer passes, which
+  /// yields ~24 of total spread — comfortably past [kMinLumaSpread]. Set lower
+  /// than kMinLumaSpread on purpose: requiring the FULL spread from a single
+  /// pass would be unreachable in most classrooms.
+  static const double _lightDelta = 12.0;
 
   /// How different the measured pose must be from baseline to count as
   /// conforming. 10% on apparent size (~distance), 7% on the tilt ratio —
@@ -530,6 +550,53 @@ class CaptureController {
     };
   }
 
+  /// Null when this pass's LIGHTING requirement is satisfied; otherwise the
+  /// corrective hint to show.
+  ///
+  /// THIS IS THE GATE THAT WAS MISSING. The pass prompts already asked the
+  /// student to move toward or away from the light, but nothing checked whether
+  /// they did — so a student who ignored the prompt got four templates captured
+  /// under one light, which is worth no more than one. Measured in the field:
+  /// four templates spanning 6.96 luma, and the same palm then scored 0.82 in
+  /// the enrolment spot and 0.32 twenty-one luma away.
+  ///
+  /// Verified exactly the way pose conformance is: against the measured
+  /// accepted-frame luma, not on trust.
+  ///
+  /// Fails OPEN on pass 1 (it IS the baseline), when there is no baseline yet,
+  /// and once the grace period has elapsed.
+  String? _lightHint(double brightness) {
+    if (!_varyPose || _pass == 1) return null;
+    final base = _baselineLuma;
+    if (base == null) return null; // nothing to compare against — fail open
+
+    final variant = _lightVariantFor(_pass);
+    if (variant == _LightVariant.baseline) return null;
+
+    final delta = brightness - base;
+    // Accept movement in EITHER direction as long as it is far enough: a room
+    // that cannot get brighter may still be able to get darker, and a template
+    // set that spans 24 luma is what matters, not which way it went.
+    final moved = delta.abs() >= _lightDelta;
+    if (moved) {
+      _lightWaitStartedAt = null;
+      return null;
+    }
+
+    // Not there yet. Let it through once the student has clearly tried for a
+    // while, rather than blocking enrolment outright.
+    _lightWaitStartedAt ??= DateTime.now();
+    if (DateTime.now().difference(_lightWaitStartedAt!) > _lightGracePeriod) {
+      return null;
+    }
+
+    final towards = variant == _LightVariant.brighter
+        ? 'Move toward the window or a brighter spot'
+        : 'Step away from the light, into shade';
+    return '$towards — the light needs to change for this scan '
+        '(${delta.abs().toStringAsFixed(0)} of ${_lightDelta.toStringAsFixed(0)})';
+  }
+
   /// [passes] overrides [totalPasses] for this run — 4 for enrollment, 2 for
   /// attendance. [varyPose] turns on the enrollment pose prompts AND their
   /// verification (see the pose-conformance block above); attendance leaves it
@@ -539,6 +606,8 @@ class CaptureController {
     _varyPose = varyPose;
     _baselineSize = null;
     _baselineRatio = null;
+    _baselineLuma = null;
+    _lightWaitStartedAt = null;
     _passSizes.clear();
     _passRatios.clear();
     _embeddings.clear();
@@ -664,7 +733,7 @@ class CaptureController {
           pass: _pass,
           totalPasses: _passesThisRun,
           lastQuality: q,
-          message: roi.palmPointsInFrame < 7
+          message: roi.palmPointsInFrame < PalmRoi.minPalmPointsInFrame
               ? 'Show your whole palm — move your hand back'
               : 'Move your palm into the ring',
         ));
@@ -672,6 +741,26 @@ class CaptureController {
       }
 
       _autoDetectedSide ??= det.side;
+
+      // ── Step 2.45: LIGHTING conformance (enrollment passes 2+) ────────────
+      // Checked BEFORE pose: moving into different light is the requirement
+      // that actually decides whether multi-template enrolment is worth
+      // anything, and asking for two corrections at once reads as noise. Get
+      // the student into the new light first, then fine-tune the pose there.
+      final lightHint = _lightHint(q.brightness);
+      if (lightHint != null) {
+        _logFrame(frameClock, stageUs, 'light_hint');
+        _emit(CaptureProgress(
+          phase: CapturePhase.capturing,
+          goodFrames: _embeddings.length,
+          targetFrames: maxFrames,
+          pass: _pass,
+          totalPasses: _passesThisRun,
+          lastQuality: q,
+          message: lightHint,
+        ));
+        return;
+      }
 
       // ── Step 2.5: Pose conformance (enrollment passes 2+) ─────────────────
       // The pass prompt asked for a specific change (further / closer / tilt);
@@ -858,6 +947,16 @@ class CaptureController {
         _baselineRatio =
             _passRatios.reduce((a, b) => a + b) / _passRatios.length;
       }
+      // Pass 1 also fixes the LIGHTING baseline that later passes must move
+      // away from. Taken from this pass's own accepted frames, so it is the
+      // light the model actually saw, not an ambient guess.
+      if (_varyPose && _pass == 1 && _passTemplateLuma.isNotEmpty) {
+        final l = _passTemplateLuma.last;
+        if (!l.isNaN) _baselineLuma = l;
+      }
+      // Each pass gets its own grace period — a slow pass 2 must not spend
+      // pass 3's allowance.
+      _lightWaitStartedAt = null;
       _passSizes.clear();
       _passRatios.clear();
 

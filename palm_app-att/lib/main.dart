@@ -7,6 +7,7 @@ import 'config/app_theme.dart';
 import 'firebase_options.dart';
 import 'screens/advisor_home_screen.dart';
 import 'screens/open_period_screen.dart';
+import 'screens/timetable_edit_screen.dart';
 import 'screens/assign_student_screen.dart';
 import 'screens/attendance_screen.dart';
 import 'screens/capture_screen.dart';
@@ -53,6 +54,7 @@ class PalmPayApp extends StatelessWidget {
     '/advisor': (_) => const AdvisorHomeScreen(),
     // YEAR 3 ONLY — palm-verified period opening (build brief §5).
     '/open-period': (_) => const OpenPeriodScreen(),
+    '/timetable-edit': (_) => const TimetableEditScreen(),
     '/assign-students': (_) => const AssignStudentScreen(),
     '/manage-advisors': (_) => const ManageAdvisorsScreen(),
     '/wifi-fingerprint': (_) => const WifiFingerprintScreen(),

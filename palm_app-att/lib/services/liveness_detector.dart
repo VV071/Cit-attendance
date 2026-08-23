@@ -78,7 +78,7 @@ class LivenessDetector {
   static const int warmupFrames = 1;
 
   const LivenessDetector({
-    this.minMotionScore = 1.8,
+    this.minMotionScore = 1.0,
     this.maxMotionScore = 45.0,
     this.minTextureVariance = 4.0,
     this.maxMoireScore = 0.45,

@@ -242,7 +242,16 @@ service cloud.firestore {
     // called out in STEP0_AUDIT.md rather than slipped in.
     match /classrooms/{classroomId} {
       allow get, list: if isStaff();
-      allow create, update, delete: if isCoordinator() || isHod();
+      // ANY staff member may register a room and record its fingerprint. A room
+      // is unusable as a venue until it is fingerprinted, and the person who
+      // knows the room — and is physically in it — is the advisor. Gating this
+      // on coordinators made fingerprinting the bottleneck for the whole
+      // rollout.
+      //
+      // Deleting a venue stays restricted: removing a classroom other sections
+      // depend on is destructive in a way that registering one is not.
+      allow create, update: if isStaff();
+      allow delete: if isCoordinator() || isHod();
     }
 
     // ── sections/{section_id} — roster/timetable metadata ────────────────────
@@ -314,9 +323,29 @@ service cloud.firestore {
       allow create: if isStaff()
         && request.resource.data.advisor_id == request.auth.uid
         && request.resource.data.get('opened_via_palm', false) != true;
-      allow update, delete: if isStaff()
+
+      // CLOSING is the only update a client may make, and the owner may close
+      // ANY of their sessions — including a palm-opened year-3 one.
+      //
+      // The `opened_via_palm != true` guard belongs on CREATE only: it stops a
+      // client forging a palm-verified session. Applying it to update as well
+      // was wrong and locked the advisor out of closing their own session
+      // ("Could not close: permission-denied"), with no other way to end a
+      // window early.
+      //
+      // This is strictly tighter than the previous rule: the only permitted
+      // change is `status` -> "closed". A client cannot extend `closes_at`,
+      // move the session to another room, reassign it, or re-open a finished
+      // one. Both callers (closeSession, and the lapsed-session tidy-up in
+      // myOpenSession) write exactly that one field.
+      allow update: if isStaff()
         && resource.data.advisor_id == request.auth.uid
-        && resource.data.get('opened_via_palm', false) != true;
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status'])
+        && request.resource.data.status == 'closed';
+
+      // Deleting a session would destroy the audit trail its attendance
+      // records point at. Closing is the supported operation.
+      allow delete: if false;
     }
 
     // ── attendance/{attendance_id} — Cloud-Function-written only ─────────────

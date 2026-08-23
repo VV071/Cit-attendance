@@ -2,9 +2,14 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:cloud_functions/cloud_functions.dart';
+import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'capture_controller.dart' show PassTemplate;
+import 'firestore_ref.dart';
 import 'hand_detector.dart';
+import 'wifi_scan_service.dart';
+import 'wire_codec.dart';
 
 /// One period of a section's day, as the server resolved it.
 class DayPlanPeriod {
@@ -100,6 +105,35 @@ class DayPlan {
         'breaks': breaks,
         'student_window_minutes': studentWindowMinutes,
       };
+}
+
+/// One recurring weekly entry: `timetable/{sectionId}/entries/{weekday}_{period}`.
+class TimetableEntry {
+  final int weekday; // 1=Mon .. 6=Sat
+  final int periodNo;
+  final String? venueId;
+  final String? subject;
+  final String? staffUid;
+
+  const TimetableEntry({
+    required this.weekday,
+    required this.periodNo,
+    this.venueId,
+    this.subject,
+    this.staffUid,
+  });
+
+  static const weekdayNames = ['', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+  String get weekdayName =>
+      weekday >= 1 && weekday <= 6 ? weekdayNames[weekday] : '?';
+
+  factory TimetableEntry.fromMap(Map m) => TimetableEntry(
+        weekday: (m['weekday'] as num).toInt(),
+        periodNo: (m['period_no'] as num).toInt(),
+        venueId: m['venue_id'] as String?,
+        subject: m['subject'] as String?,
+        staffUid: m['staff_uid'] as String?,
+      );
 }
 
 /// Result of a staff member palm-opening a period.
@@ -201,12 +235,20 @@ class TimetableService {
     required int periodNo,
     required Float32List probeEmbedding,
     required HandSide handSide,
+    // The advisor's own Wi-Fi scan, taken standing in the room right now.
+    // Becomes the session's self-calibrating anchor (BUILD BRIEF Part 2) if
+    // non-empty; an empty/omitted scan just means this session falls back to
+    // the venue's stored fingerprint, same as before this shipped.
+    List<WifiAccessPointInfo> wifi = const [],
   }) async {
     final res = await _functions.httpsCallable('openSession').call({
       'section_id': sectionId,
       'period_no': periodNo,
-      'probe_embedding': probeEmbedding.toList(),
+      // Packed transport (BUILD BRIEF §1.2) — the function decodes this the
+      // same way as a student's submitAttendance probe.
+      'embedding_packed': WireCodec.packEmbeddingInt8(probeEmbedding),
       'hand_side': handSide.label,
+      if (wifi.isNotEmpty) 'wifi_packed': WireCodec.packWifiScan(wifi),
     });
     return OpenedSession.fromMap((res.data as Map));
   }
@@ -217,11 +259,27 @@ class TimetableService {
     required Float32List template,
     required HandSide handSide,
     required String modelVersion,
+    List<PassTemplate> passTemplates = const [],
     Map<String, dynamic>? illumination,
     Map<String, dynamic>? pose,
   }) async {
     await _functions.httpsCallable('enrollStaffPalm').call({
+      // The averaged vector, still sent so anything reading the legacy single
+      // `embedding` field keeps working.
       'embedding': template.toList(),
+      // MULTI-TEMPLATE: the per-pass vectors kept SEPARATE, each with the
+      // lighting it was captured under. This is what openSession scores
+      // max() against — averaging them into one blurred template is what made
+      // advisors unable to open their own periods.
+      if (passTemplates.isNotEmpty)
+        'embeddings': [
+          for (final t in passTemplates)
+            {
+              'vec': t.vec.toList(),
+              'enroll_luma_mean': t.lumaMean,
+              'enroll_luma_std': t.lumaStd,
+            },
+        ],
       'hand_side': handSide.label,
       'model_version': modelVersion,
       'illumination': illumination,
@@ -275,6 +333,68 @@ class TimetableService {
     return ((res.data as Map)['day_plan_version'] as num?)?.toInt();
   }
 
+  /// The recurring weekly default for (section, weekday, period). This is the
+  /// bottom of the §1 venue-resolution precedence — without at least one of
+  /// these, a section has no resolvable venue for any period and every
+  /// attendance attempt is rejected `venue_not_resolved`. The `setTimetableEntry`
+  /// Cloud Function existed server-side with no client caller until this —
+  /// there was genuinely no way to reach it from the app.
+  Future<int?> setTimetableEntry({
+    required String sectionId,
+    required int weekday, // 1=Mon .. 6=Sat
+    required int periodNo,
+    String? venueId,
+    String? subject,
+    String? staffUid,
+    bool clear = false,
+  }) async {
+    final res = await _functions.httpsCallable('setTimetableEntry').call({
+      'section_id': sectionId, 'weekday': weekday, 'period_no': periodNo,
+      'venue_id': venueId, 'subject': subject, 'staff_uid': staffUid,
+      'clear': clear,
+    });
+    return ((res.data as Map)['day_plan_version'] as num?)?.toInt();
+  }
+
+  /// "F" and "CSE-F" name the same section — see the identical
+  /// `normalizeSectionId` in functions/timetable.js. Every write to
+  /// `timetable/{id}/entries` goes through a Cloud Function that normalizes
+  /// before building the path, so a client reading the RAW id it happens to be
+  /// holding (typically `staff.section`, in the older "CSE-F" spelling) would
+  /// read an empty collection while the real entries sit under "F". The two
+  /// direct-read methods below must normalize the same way or they silently
+  /// disagree with what the function actually wrote.
+  static String normalizeSectionId(String id) {
+    final s = id.trim();
+    final i = s.lastIndexOf('-');
+    return (i == -1 ? s : s.substring(i + 1)).toUpperCase();
+  }
+
+  /// Every recurring timetable entry for a section, across all weekdays.
+  /// Read directly (not through a function) — firestore.rules already allows
+  /// `get, list: if isStaff()` on this collection, and a plain list-and-parse
+  /// needs no server round trip.
+  Future<List<TimetableEntry>> listEntries(String sectionId) async {
+    final snap = await appFirestore
+        .collection('timetable/${normalizeSectionId(sectionId)}/entries')
+        .get();
+    return snap.docs.map((d) => TimetableEntry.fromMap(d.data())).toList()
+      ..sort((a, b) {
+        final w = a.weekday.compareTo(b.weekday);
+        return w != 0 ? w : a.periodNo.compareTo(b.periodNo);
+      });
+  }
+
+  /// Cheap existence check for the setup checklist — true the moment ANY
+  /// period of ANY weekday resolves, without pulling every entry.
+  Future<bool> hasAnyEntries(String sectionId) async {
+    final snap = await appFirestore
+        .collection('timetable/${normalizeSectionId(sectionId)}/entries')
+        .limit(1)
+        .get();
+    return snap.docs.isNotEmpty;
+  }
+
   /// Campus-local date (Asia/Kolkata). Only used to pick a cache key and to
   /// default a request — every decision that matters uses SERVER time.
   static String _todayIst() {
@@ -297,6 +417,9 @@ class TimetableService {
         'palm_below_threshold' =>
           "Your palm didn't match closely enough. Try again in even lighting, "
               'holding your hand square to the camera.',
+        'period_already_completed' =>
+          'That period has already had its attendance window today. Each '
+              'period can be opened once — pick another period.',
         'venue_not_resolved' =>
           'No venue is set for this period. Add a timetable entry or an '
               'override before opening it.',

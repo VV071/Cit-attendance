@@ -30,6 +30,13 @@ class _AssignStudentScreenState extends ConsumerState<AssignStudentScreen> {
   List<RosterEntry> _roster = [];
   bool _loadingRoster = false;
 
+  /// Guards `_classroomCtrl` against `_load()`'s async staff-profile fetch:
+  /// that fetch is a forced `invalidate` + refetch (see the comment in
+  /// `_load`), so it is not fast, and if the advisor starts typing a
+  /// classroom override before it resolves, the resolve must not silently
+  /// wipe what they typed.
+  bool _classroomTouchedByUser = false;
+
   @override
   void initState() {
     super.initState();
@@ -55,7 +62,9 @@ class _AssignStudentScreenState extends ConsumerState<AssignStudentScreen> {
       _section = (staff?.sections.isNotEmpty ?? false)
           ? staff!.sections.first
           : staff?.section;
-      _classroomCtrl.text = staff?.classroomId ?? '';
+      if (!_classroomTouchedByUser && _classroomCtrl.text.isEmpty) {
+        _classroomCtrl.text = staff?.classroomId ?? '';
+      }
     });
     if (_section != null) _refreshRoster();
   }
@@ -220,6 +229,7 @@ class _AssignStudentScreenState extends ConsumerState<AssignStudentScreen> {
                       controller: _classroomCtrl,
                       textCapitalization: TextCapitalization.characters,
                       style: AppTheme.bodyLarge,
+                      onChanged: (_) => _classroomTouchedByUser = true,
                       decoration: const InputDecoration(
                         labelText: 'Assigned classroom (optional)',
                         hintText: 'C302',

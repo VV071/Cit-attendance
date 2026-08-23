@@ -34,6 +34,14 @@ class ClassroomService {
     return snap.docs.map((d) => Classroom.fromFirestore(d.data())).toList();
   }
 
+  /// Every venue that actually has a fingerprint — the only ones usable as a
+  /// timetable entry, override, or OD target (the server refuses an
+  /// unfingerprinted room with `venue_not_fingerprinted`).
+  Future<List<Classroom>> fingerprinted() async {
+    final all0 = await all();
+    return all0.where((c) => c.isFingerprinted).toList();
+  }
+
   /// Admin fingerprint capture (§7): write the chosen AP set onto the
   /// classroom. Preserves existing geo/config fields via merge.
   ///
@@ -46,6 +54,11 @@ class ClassroomService {
     String classroomId,
     List<WifiAccessPointInfo> aps, {
     int minBssidMatches = 2,
+    String? room,
+    String? building,
+    String? floor,
+    bool? isLab,
+    int rssiTolerance = 12,
   }) async {
     if (aps.isEmpty) {
       throw ArgumentError('Refusing to save an empty fingerprint for $classroomId');
@@ -53,10 +66,22 @@ class ClassroomService {
     final threshold = minBssidMatches.clamp(1, aps.length);
     await _col.doc(classroomId).set({
       'classroom_id': classroomId,
+      // `room` is what students and staff see as the venue name in a day plan;
+      // without it the plan falls back to the raw id.
+      if (room != null && room.isNotEmpty) 'room': room,
+      if (building != null && building.isNotEmpty) 'building': building,
+      if (floor != null && floor.isNotEmpty) 'floor': floor,
+      if (isLab != null) 'is_lab': isLab,
       'wifi_fingerprint': aps
           .map((a) => {'bssid': a.bssid.toLowerCase(), 'ssid': a.ssid, 'typical_rssi': a.rssi})
           .toList(),
       'min_bssid_matches': threshold,
+      // How far an observed signal may sit from `typical_rssi` and still count.
+      // The server matches on the RSSI-ranked PROFILE, not bare BSSID presence,
+      // because roof-mounted routers mean adjacent rooms see the same APs at
+      // nearly the same strength — set overlap alone cannot separate 301 from
+      // 302. Stored per venue since labs and classrooms differ.
+      'rssi_tolerance': rssiTolerance,
       'updated_at': DateTime.now().toIso8601String(),
     }, SetOptions(merge: true));
   }

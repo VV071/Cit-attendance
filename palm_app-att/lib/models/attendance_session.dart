@@ -12,6 +12,15 @@ class AttendanceSession {
   final String status; // "open" | "closed"
   final String? rotatingCode; // optional defence-in-depth / iOS fallback
 
+  /// Which period this session was opened for. Null on a LEGACY session (the
+  /// old single-classroom flow had no concept of periods); set by the year-3
+  /// `openSession` function. Without this the period-opening screen cannot
+  /// tell WHICH period is currently live, so returning to it showed nothing as
+  /// open even while a session was running.
+  final int? periodNo;
+  final String? resolvedVenueId;
+  final bool openedViaPalm;
+
   const AttendanceSession({
     required this.sessionId,
     required this.classroomId,
@@ -21,6 +30,9 @@ class AttendanceSession {
     required this.closesAt,
     required this.status,
     this.rotatingCode,
+    this.periodNo,
+    this.resolvedVenueId,
+    this.openedViaPalm = false,
   });
 
   bool get isOpen =>
@@ -48,6 +60,9 @@ class AttendanceSession {
       closesAt: parseTs(d['closes_at']),
       status: d['status'] as String? ?? 'closed',
       rotatingCode: d['rotating_code'] as String?,
+      periodNo: (d['period_no'] as num?)?.toInt(),
+      resolvedVenueId: d['resolved_venue_id'] as String?,
+      openedViaPalm: d['opened_via_palm'] as bool? ?? false,
     );
   }
 }

@@ -27,9 +27,11 @@ import { setGlobalOptions } from "firebase-functions/v2";
 import {
   campusNow, loadSection, isYear3Section, loadScheduleTemplate,
   breakAt, periodAt, periodByNo, resolveVenue, resolveAuthorisedOpeners,
-  matchWifiProfile, regenerateDayPlan,
+  matchWifiProfile, regenerateDayPlan, normalizeSectionId,
 } from "./timetable.js";
 import { adaptiveCandidate } from "./adaptive.js";
+import { resolveEmbedding, resolveWifiScan } from "./wire_codec.js";
+import { matchAnchorWifi, foldBoundarySample } from "./wifi_anchor.js";
 
 initializeApp();
 // This project's Firestore database is literally named `default`, NOT the
@@ -99,6 +101,29 @@ function requireAuth(request) {
   // Student id derived from the token, NOT the client payload (spec §6.2.5).
   const studentId = email.split("@")[0].toUpperCase();
   return { uid: auth.uid, email, studentId };
+}
+
+/**
+ * Does this staff member own the section?
+ *
+ * There are TWO fields in the wild for the same fact — `sections` (written by
+ * the older seed/assignAdvisor path) and `advisor_of` (written by the role
+ * migration and the §7 model). A staff document routinely has one populated and
+ * the other empty, which produced a split brain: an advisor with only
+ * `advisor_of` could open a period for their section but could not assign a
+ * student to it or list its roster, because those checks read only `sections`.
+ *
+ * Accept either. One helper so a future endpoint cannot pick the wrong one.
+ */
+function staffOwnsSection(staff, sectionId) {
+  if (!staff || !sectionId) return false;
+  // staff.sections / staff.advisor_of were populated before sections/{id}
+  // existed and hold the "CSE-<letter>" spelling; sectionId arriving here may
+  // be either spelling. Normalize BOTH sides so ownership does not silently
+  // fail just because the two records happen to spell the section differently.
+  const want = normalizeSectionId(sectionId);
+  const norm = (arr) => (Array.isArray(arr) ? arr.map(normalizeSectionId) : []);
+  return norm(staff.sections).includes(want) || norm(staff.advisor_of).includes(want);
 }
 
 /** Cosine similarity of two equal-length vectors (defensive re-normalization). */
@@ -233,11 +258,18 @@ function poseFields(probePose, enrollPose) {
 const EMBEDDING_DIM = 256;
 
 /**
- * Every usable template for a student, from EITHER schema shape.
+ * Every usable template held by an enrolled PERSON, from EITHER schema shape.
+ *
+ * Works on any document that carries templates the way enrolment writes them:
+ * a student doc (`students/{id}`), or a staff member's palm sub-map
+ * (`staff/{uid}.palm`). Both are passed in here so staff verification gets the
+ * identical multi-template treatment students get — staff were left on a plain
+ * single-vector cosine long after students moved to max()-over-templates, which
+ * gave advisors the full 28.7% false-reject rate the change existed to fix.
  *
  * Supports the legacy single `embedding` field and the new `embeddings[]`
  * array simultaneously, because 8,000+ students are already enrolled with one
- * template and forcing them all to re-enrol is not acceptable. A student with
+ * template and forcing them all to re-enrol is not acceptable. Someone with
  * one template verifies exactly as before — same score, same outcome.
  *
  * Filtering happens HERE so every caller gets the same rules:
@@ -245,7 +277,7 @@ const EMBEDDING_DIM = 256;
  *  - wrong hand_side is skipped (left and right palms are different identities)
  *  - malformed vectors are skipped rather than crashing the comparison
  */
-function loadStudentTemplates(student, { modelVersion, handSide }) {
+function loadTemplates(student, { modelVersion, handSide }) {
   const out = [];
   const push = (vec, meta, index) => {
     if (!Array.isArray(vec) || vec.length !== EMBEDDING_DIM) return;
@@ -322,10 +354,9 @@ export const submitAttendance = onCall(async (request) => {
   const p = request.data || {};
   const {
     session_id,
-    nonce,
-    probe_embedding,
+    nonce = null,
+    idempotency_key = null,
     hand_side,
-    wifi_scan = [],
     gps = null,
     is_mock_location = false,
     device_id = null,
@@ -333,14 +364,43 @@ export const submitAttendance = onCall(async (request) => {
     illumination = null,
     pose = null,
   } = p;
+  // Packed (int8+scale embedding, raw-byte BSSID+RSSI wifi scan) if the client
+  // sent it, else the legacy plain-JSON shape — see wire_codec.js. Either way
+  // this produces the exact same float array / AP list the scoring below has
+  // always worked against; nothing past this line knows which wire format was
+  // used.
+  const probe_embedding = resolveEmbedding(p, "embedding_packed", "probe_embedding");
+  const wifi_scan = resolveWifiScan(p, "wifi_packed", "wifi_scan");
 
-  if (!session_id || !nonce || !Array.isArray(probe_embedding)) {
-    throw new HttpsError("invalid-argument", "Missing session_id, nonce or probe_embedding.");
+  // A request now authenticates with EITHER a server-issued nonce (legacy,
+  // still supported so an older installed app keeps working) OR a
+  // client-generated idempotency_key (BUILD BRIEF §1.4) — never neither.
+  if (!session_id || (!nonce && !idempotency_key) || !Array.isArray(probe_embedding)) {
+    throw new HttpsError(
+      "invalid-argument",
+      "Missing session_id, nonce/idempotency_key, or probe embedding."
+    );
   }
 
   const { threshold, modelVersion, adaptiveEnabled, adaptiveThreshold } =
     await loadModelConfig();
   const now = Timestamp.now();
+
+  // Computed once, from the request only — no Firestore read needed — so it's
+  // available to `reject()` and to both the idempotency and replay checks.
+  const probeHash = sha256Hex(JSON.stringify(probe_embedding));
+  const payloadHash = idempotency_key
+    ? sha256Hex(
+        JSON.stringify({
+          session_id,
+          probeHash,
+          hand_side: hand_side ?? null,
+          wifi: (wifi_scan || [])
+            .map((a) => `${String(a.bssid).toLowerCase()}:${a.rssi}`)
+            .sort(),
+        })
+      )
+    : null;
 
   // Everything below runs in a transaction so nonce consumption and the
   // duplicate check can't race a second concurrent submission.
@@ -366,6 +426,11 @@ export const submitAttendance = onCall(async (request) => {
     let evWasOd = false;
     let evWasSubstitute = false;
     let evWifiScore = null;
+    // Self-calibrating Wi-Fi boundary evidence (year 3 only) — null whenever
+    // the fallback fingerprint path was used instead of an anchor.
+    let evWifiSource = null;
+    let evDominantDeltaDb = null;
+    let evCorroboratingAps = null;
     let evDate = null;
     let evTemplateCount = null;
     let evMatchedIndex = null;
@@ -389,7 +454,9 @@ export const submitAttendance = onCall(async (request) => {
         palm_score: evScore,
         palm_threshold_used: threshold,
         model_version: modelVersion,
-        probe_embedding_hash: sha256Hex(JSON.stringify(probe_embedding)),
+        probe_embedding_hash: probeHash,
+        idempotency_key,
+        idempotency_payload_hash: payloadHash,
         wifi_matched_bssids: evMatched,
         wifi_match_count: evMatched.length,
         gps_lat: gps?.lat ?? null,
@@ -405,9 +472,9 @@ export const submitAttendance = onCall(async (request) => {
         was_od: evWasOd,
         was_substitute: evWasSubstitute,
         wifi_match_score: evWifiScore,
-      template_count: evTemplateCount,
-      matched_template_index: evMatchedIndex,
-      per_template_scores: evPerTemplate,
+        wifi_source: evWifiSource,
+        wifi_dominant_delta_db: evDominantDeltaDb,
+        wifi_corroborating_aps: evCorroboratingAps,
         template_count: evTemplateCount,
         matched_template_index: evMatchedIndex,
         per_template_scores: evPerTemplate,
@@ -427,13 +494,73 @@ export const submitAttendance = onCall(async (request) => {
       };
     }
 
-    // 1. Nonce valid, unused, unexpired, and belongs to this student.
-    const nonceRef = db.doc(`nonces/${nonce}`);
-    const nonceSnap = await tx.get(nonceRef);
-    if (!nonceSnap.exists) return reject("invalid_nonce");
-    const n = nonceSnap.data();
-    if (n.used || n.student_id !== studentId || n.expires_at.toMillis() < Date.now()) {
-      return reject("invalid_nonce");
+    // 0. Idempotency retry — a client-generated key replaces the nonce round
+    // trip (BUILD BRIEF §1.4). Same key + same payload returns the ORIGINAL
+    // verdict untouched (so a lost response on a flaky link is safe to
+    // retry); same key + a different payload is a tamper/bug, not a normal
+    // outcome, and is refused outright rather than scored.
+    if (idempotency_key) {
+      const priorSnap = await tx.get(
+        db
+          .collection("attendance")
+          .where("student_id", "==", studentId)
+          .where("idempotency_key", "==", idempotency_key)
+          .limit(1)
+      );
+      if (!priorSnap.empty) {
+        const prior = priorSnap.docs[0].data();
+        if (prior.idempotency_payload_hash !== payloadHash) {
+          throw new HttpsError(
+            "invalid-argument",
+            "idempotency_key reused with a different payload."
+          );
+        }
+        return {
+          status: prior.status,
+          decision_reason: prior.decision_reason,
+          attendance_id: priorSnap.docs[0].id,
+          palm_score: prior.palm_score,
+          palm_threshold_used: prior.palm_threshold_used,
+          wifi_match_count: prior.wifi_match_count,
+          already_recorded: true,
+        };
+      }
+    }
+
+    // 0b. Replayed capture — the SAME probe bytes accepted once before, on a
+    // DIFFERENT session, reappearing. A live camera never reproduces
+    // bit-identical floats frame to frame, so an exact hash match against an
+    // already-ACCEPTED submission is a captured-and-resent payload, not a
+    // fresh scan.
+    //
+    // Scoped to exclude THIS session deliberately: an accepted record already
+    // sitting in the current session for this exact probe is the ordinary
+    // "already marked present" case, which check 4 below reports as
+    // `duplicate` — a more specific and more useful message than a replay
+    // warning. Only a match in some OTHER session is a genuine replay signal.
+    const replaySnap = await tx.get(
+      db
+        .collection("attendance")
+        .where("probe_embedding_hash", "==", probeHash)
+        .where("status", "==", "present")
+        .limit(5)
+    );
+    if (replaySnap.docs.some((d) => d.get("session_id") !== session_id)) {
+      return reject("replayed_capture");
+    }
+
+    // 1. Legacy nonce path — kept working for an installed app that hasn't
+    // picked up the idempotency_key protocol yet. New clients send
+    // idempotency_key and skip this entirely (no requestNonce round trip).
+    let nonceRef = null;
+    if (nonce) {
+      nonceRef = db.doc(`nonces/${nonce}`);
+      const nonceSnap = await tx.get(nonceRef);
+      if (!nonceSnap.exists) return reject("invalid_nonce");
+      const n = nonceSnap.data();
+      if (n.used || n.student_id !== studentId || n.expires_at.toMillis() < Date.now()) {
+        return reject("invalid_nonce");
+      }
     }
 
     // 2. Session open, within window, section matches the student.
@@ -463,7 +590,11 @@ export const submitAttendance = onCall(async (request) => {
     // 1/2/4 — keeps the pre-existing behaviour untouched. The new logic is
     // opt-in, never a default, which is what makes the other years unreachable
     // from here rather than merely untested.
-    const sectionId = student.section || sess.section || null;
+    // "F" and "CSE-F" name the same section (see normalizeSectionId) — the
+    // student and the session may carry either spelling depending on when
+    // that record was written. Normalize once, here, and every downstream
+    // path (timetable, day plan, venue resolution) uses this canonical form.
+    const sectionId = normalizeSectionId(student.section || sess.section || null);
     const section = await loadSection(db, sectionId);
     const year3 = isYear3Section(section);
 
@@ -526,7 +657,7 @@ export const submitAttendance = onCall(async (request) => {
     // side of the threshold. Treat it as not-enrolled so the student is
     // prompted to re-enroll instead.
     // With embeddings[] the model_version lives PER TEMPLATE, so the gate moves
-    // into loadStudentTemplates: it drops any template from another embedding
+    // into loadTemplates: it drops any template from another embedding
     // space and keeps the rest. Only when that leaves nothing usable is this a
     // version mismatch. The legacy single-embedding path is unchanged, because
     // there the doc-level model_version is the template's model_version.
@@ -543,7 +674,11 @@ export const submitAttendance = onCall(async (request) => {
       return reject("section_not_assigned");
     }
 
-    if (sess.section && student.section !== sess.section) {
+    // Compare NORMALIZED forms — student.section and sess.section can each
+    // independently be "F" or "CSE-F" depending on when they were written, and
+    // this check must not reject a genuinely matching section just because the
+    // two records spell it differently.
+    if (sess.section && normalizeSectionId(student.section) !== normalizeSectionId(sess.section)) {
       return reject("outside_session");
     }
 
@@ -578,17 +713,17 @@ export const submitAttendance = onCall(async (request) => {
 
     // 5. Palm — MAX over the student's templates.
     //
-    // hand_side is gated per template inside loadStudentTemplates, before any
+    // hand_side is gated per template inside loadTemplates, before any
     // comparison, so a right-hand probe is never scored against a left-hand
     // template. If that filter removes everything but the student does hold
     // templates, the cause is the hand, not enrolment — report it as such
     // rather than as a generic failure.
-    const templates = loadStudentTemplates(student, {
+    const templates = loadTemplates(student, {
       modelVersion,
       handSide: hand_side,
     });
     if (!templates.length) {
-      const anyIgnoringHand = loadStudentTemplates(student, {
+      const anyIgnoringHand = loadTemplates(student, {
         modelVersion,
         handSide: null,
       });
@@ -618,22 +753,45 @@ export const submitAttendance = onCall(async (request) => {
     const room = roomSnap.data();
     let matched;
     let wifiOk;
+    let wifiRejectReason = "wifi_mismatch";
     if (year3) {
-      // RSSI-RANKED PROFILE match. Roof-mounted routers and ~7x6x3 m rooms mean
-      // adjacent rooms see nearly the same APs at nearly the same strength, so
-      // set overlap alone cannot separate 301 from 302. The score is recorded on
-      // every attempt — pass or fail — so rssi_tolerance can be tuned from real
-      // data instead of guessed.
-      const prof = matchWifiProfile(room.wifi_fingerprint, wifi_scan, {
-        rssi_tolerance: room.rssi_tolerance,
-        min_bssid_matches: room.min_bssid_matches,
-        top_n: room.wifi_top_n,
-      });
-      if (prof.registeredCount === 0) return reject("classroom_not_configured");
-      matched = prof.matched;
-      evMatched = matched;
-      evWifiScore = prof.score;
-      wifiOk = prof.ok;
+      // Self-calibrating room boundary (BUILD BRIEF Part 2): prefer the
+      // ANCHOR — the advisor's own scan taken standing in the room, minutes
+      // before, at session open — over a fingerprint that may be weeks old
+      // and never tracks AP replacement, channel changes, or crowd
+      // absorption. Fall back to the stored fingerprint when a session has
+      // no anchor (e.g. opened before this shipped).
+      if (Array.isArray(sess.anchor_scan) && sess.anchor_scan.length > 0) {
+        const anchorMatch = matchAnchorWifi(sess.anchor_scan, wifi_scan, room.boundary_db);
+        matched = sess.anchor_scan
+          .filter((a) => (wifi_scan || []).some((s) => String(s.bssid).toLowerCase() === String(a.bssid).toLowerCase()))
+          .map((a) => String(a.bssid).toLowerCase());
+        evMatched = matched;
+        evWifiScore = anchorMatch.matchScore;
+        evWifiSource = "anchor";
+        evDominantDeltaDb = anchorMatch.dominantDeltaDb;
+        evCorroboratingAps = anchorMatch.corroboratingAps;
+        wifiOk = anchorMatch.ok;
+        if (!wifiOk) wifiRejectReason = anchorMatch.reason;
+      } else {
+        // RSSI-RANKED PROFILE match against the stored fingerprint — the
+        // FALLBACK path. Roof-mounted routers and ~7x6x3 m rooms mean
+        // adjacent rooms see nearly the same APs at nearly the same
+        // strength, so set overlap alone cannot separate 301 from 302. The
+        // score is recorded on every attempt — pass or fail — so
+        // rssi_tolerance can be tuned from real data instead of guessed.
+        const prof = matchWifiProfile(room.wifi_fingerprint, wifi_scan, {
+          rssi_tolerance: room.rssi_tolerance,
+          min_bssid_matches: room.min_bssid_matches,
+          top_n: room.wifi_top_n,
+        });
+        if (prof.registeredCount === 0) return reject("classroom_not_configured");
+        matched = prof.matched;
+        evMatched = matched;
+        evWifiScore = prof.score;
+        evWifiSource = "fingerprint";
+        wifiOk = prof.ok;
+      }
     } else {
       const registered = new Set(
         (room.wifi_fingerprint || []).map((a) => String(a.bssid).toLowerCase())
@@ -664,11 +822,23 @@ export const submitAttendance = onCall(async (request) => {
     let status = "present";
     let reason = "ok";
     if (!palmOk) { status = "rejected"; reason = "palm_below_threshold"; }
-    else if (!wifiOk) { status = "rejected"; reason = "wifi_mismatch"; }
+    else if (!wifiOk) { status = "rejected"; reason = wifiRejectReason; }
     else if (!gpsOk) { status = "rejected"; reason = "gps_out_of_campus"; }
 
-    // Consume the nonce regardless of outcome (single-use).
-    tx.update(nonceRef, { used: true, used_at: now });
+    // Consume the nonce regardless of outcome (single-use) — only on the
+    // legacy path; idempotency_key has no server-issued token to consume.
+    if (nonceRef) tx.update(nonceRef, { used: true, used_at: now });
+
+    // 7b. Fold this delta into the venue's learned boundary (BUILD BRIEF
+    // §2.4) — ONLY for an anchor-matched, palm-ACCEPTED attempt: we already
+    // trust this student was genuinely in the room, so their dominant-AP
+    // delta is a real in-room sample, not noise from a false accept. Written
+    // in the same transaction as the attendance record; best-effort in the
+    // sense that a boundary that's briefly a request behind costs nothing.
+    if (status === "present" && evWifiSource === "anchor" && evDominantDeltaDb != null) {
+      const update = foldBoundarySample(room, evDominantDeltaDb);
+      tx.set(db.doc(`classrooms/${classroomId}`), update, { merge: true });
+    }
 
     // NOTE: no device binding is written here. Trust-on-first-use binding was
     // removed for the pilot along with the bound-device check (see check 3) —
@@ -726,7 +896,9 @@ export const submitAttendance = onCall(async (request) => {
       palm_score: score,
       palm_threshold_used: threshold,
       model_version: modelVersion,
-      probe_embedding_hash: sha256Hex(JSON.stringify(probe_embedding)),
+      probe_embedding_hash: probeHash,
+      idempotency_key,
+      idempotency_payload_hash: payloadHash,
       wifi_matched_bssids: matched,
       wifi_match_count: matched.length,
       gps_lat: gps?.lat ?? null,
@@ -742,6 +914,12 @@ export const submitAttendance = onCall(async (request) => {
       was_od: evWasOd,
       was_substitute: evWasSubstitute,
       wifi_match_score: evWifiScore,
+      wifi_source: evWifiSource,
+      wifi_dominant_delta_db: evDominantDeltaDb,
+      wifi_corroborating_aps: evCorroboratingAps,
+      template_count: evTemplateCount,
+      matched_template_index: evMatchedIndex,
+      per_template_scores: evPerTemplate,
       device_id: device_id ?? null,
       submitted_by_uid: uid,
       server_timestamp: FieldValue.serverTimestamp(),
@@ -823,7 +1001,7 @@ export const assignStudent = onCall(async (request) => {
 
   // Advisors are scoped to their own sections; admins may assign anywhere.
   const isAdmin = staff.role === "admin";
-  const ownsSection = Array.isArray(staff.sections) && staff.sections.includes(section);
+  const ownsSection = staffOwnsSection(staff, section);
   if (!isAdmin && !ownsSection) {
     throw new HttpsError("permission-denied", `You don't advise section ${section}.`);
   }
@@ -927,7 +1105,7 @@ export const listSectionRoster = onCall(async (request) => {
   if (!section) throw new HttpsError("invalid-argument", "section is required.");
 
   const isAdmin = staff.role === "admin";
-  const ownsSection = Array.isArray(staff.sections) && staff.sections.includes(section);
+  const ownsSection = staffOwnsSection(staff, section);
   if (!isAdmin && !ownsSection) {
     throw new HttpsError("permission-denied", `You don't advise section ${section}.`);
   }
@@ -1149,13 +1327,25 @@ export const listAdvisors = onCall(async (request) => {
 // human being physically present at the start of it, not to a wall clock.
 export const openSession = onCall(async (request) => {
   const { uid } = requireAuth(request);
-  const { section_id, period_no, probe_embedding, hand_side, date: clientDate } = request.data || {};
+  const p = request.data || {};
+  const { section_id: rawSectionId, period_no, hand_side, date: clientDate } = p;
+  const probe_embedding = resolveEmbedding(p, "embedding_packed", "probe_embedding");
+  // The advisor's OWN Wi-Fi scan, taken standing in the room at the moment
+  // they palm-verify — this becomes the session's anchor (BUILD BRIEF Part 2)
+  // if provided. Optional: an advisor build that hasn't shipped this yet
+  // simply opens without an anchor, and submitAttendance falls back to the
+  // stored fingerprint exactly as before.
+  const advisorWifiScan = resolveWifiScan(p, "wifi_packed", "wifi_scan");
 
-  if (!section_id || period_no == null || !Array.isArray(probe_embedding)) {
+  if (!rawSectionId || period_no == null || !Array.isArray(probe_embedding)) {
     throw new HttpsError("invalid-argument", "Missing section_id, period_no or probe_embedding.");
   }
+  // "F" and "CSE-F" name the same section — normalize once, use everywhere
+  // below, so a request sent with either spelling resolves to the same
+  // section doc, the same timetable, and the same session id.
+  const sectionId = normalizeSectionId(rawSectionId);
 
-  const section = await loadSection(db, section_id);
+  const section = await loadSection(db, sectionId);
   if (!isYear3Section(section)) {
     // Deliberate: this endpoint does not exist for other years. Sending them
     // down it would be exactly the ungated rollout the brief forbids.
@@ -1182,7 +1372,7 @@ export const openSession = onCall(async (request) => {
   // 1. AUTHORISATION — timetabled staff, the section's advisor, or the recorded
   //    substitute. Anyone else is refused before their palm is even compared.
   const { openers, substituteUid } = await resolveAuthorisedOpeners(db, {
-    sectionId: section_id, date, periodNo: period_no, weekday: clock.weekday, section,
+    sectionId, date, periodNo: period_no, weekday: clock.weekday, section,
   });
   if (!openers.has(uid)) {
     throw new HttpsError("permission-denied", "not_authorised_for_period");
@@ -1193,30 +1383,58 @@ export const openSession = onCall(async (request) => {
   const staffSnap = await db.doc(`staff/${uid}`).get();
   const staff = staffSnap.exists ? staffSnap.data() : null;
   const palm = staff?.palm;
-  if (!palm || !Array.isArray(palm.embedding) || palm.embedding.length !== 256) {
+  if (!palm) throw new HttpsError("failed-precondition", "staff_not_enrolled");
+  const { threshold, modelVersion } = await loadModelConfig();
+
+  // MAX over the staff member's templates — the SAME scoring students get.
+  //
+  // This used to be a single `cosine(probe, palm.embedding)`. That left staff
+  // on the pre-multi-template design indefinitely: one vector, one condition,
+  // and the full 28.7% false-reject rate that max()-over-templates cut to 11.1%
+  // for students. An advisor who cannot open the period blocks the whole class,
+  // so they are the LAST people who should be on the weaker path.
+  //
+  // loadTemplates handles both shapes, so a staff member still holding only the
+  // legacy single `embedding` scores exactly as they did before.
+  const templates = loadTemplates(palm, { modelVersion, handSide: hand_side });
+  if (!templates.length) {
+    // Distinguish the three ways this can be empty, so a staff member who
+    // cannot open a period is told which one applies instead of "not enrolled".
+    const anyIgnoringHand = loadTemplates(palm, { modelVersion, handSide: null });
+    if (anyIgnoringHand.length) {
+      throw new HttpsError("failed-precondition", "hand_side_mismatch");
+    }
+    const anyIgnoringVersion = loadTemplates(palm, {
+      modelVersion: palm.model_version,
+      handSide: null,
+    });
+    if (anyIgnoringVersion.length) {
+      throw new HttpsError("failed-precondition", "model_version_mismatch");
+    }
     throw new HttpsError("failed-precondition", "staff_not_enrolled");
   }
-  const { threshold, modelVersion } = await loadModelConfig();
-  if (palm.model_version !== modelVersion) {
-    throw new HttpsError("failed-precondition", "model_version_mismatch");
-  }
-  if (palm.hand_side && hand_side && palm.hand_side !== hand_side) {
-    throw new HttpsError("failed-precondition", "hand_side_mismatch");
-  }
-  const score = cosine(probe_embedding, palm.embedding);
+
+  const scored = scoreAgainstTemplates(probe_embedding, templates);
+  const score = scored.best;
   if (score === null) throw new HttpsError("invalid-argument", "bad_embedding");
   if (score < threshold) {
     // Logged so a staff member repeatedly unable to open is diagnosable rather
     // than just stuck. See issue.md: genuine pairs lose ~0.2 cosine to lighting
     // and palm angle against a 0.077 margin, so this WILL happen to real staff.
-    console.warn(`openSession: staff palm below threshold uid=${uid} score=${score} thr=${threshold}`);
+    // The per-template breakdown is logged too: if one index always wins, the
+    // enrolment did not span conditions and the extra templates bought nothing.
+    console.warn(
+      `openSession: staff palm below threshold uid=${uid} score=${score} ` +
+      `thr=${threshold} templates=${templates.length} ` +
+      `per=${JSON.stringify(scored.per)}`
+    );
     throw new HttpsError("permission-denied", "palm_below_threshold");
   }
 
   // 3. RESOLVED venue — the same resolution students will be checked against,
   //    so the fingerprint compared is automatically the room the class is in.
   const venue = await resolveVenue(db, {
-    sectionId: section_id, date, periodNo: period_no, studentId: null, weekday: clock.weekday,
+    sectionId, date, periodNo: period_no, studentId: null, weekday: clock.weekday,
   });
   if (!venue) throw new HttpsError("failed-precondition", "venue_not_resolved");
 
@@ -1230,13 +1448,52 @@ export const openSession = onCall(async (request) => {
   const now = Timestamp.now();
   const closesAt = Timestamp.fromMillis(now.toMillis() + windowMin * 60000);
 
-  // One session per (section, date, period) — a deterministic id makes a
-  // double-tap idempotent instead of opening two overlapping windows.
-  const sessionId = `${section_id}_${date}_P${period_no}`;
-  await db.doc(`attendance_sessions/${sessionId}`).set({
+  // ONE window per (section, date, period), for the whole day.
+  //
+  // The deterministic id makes a double-tap idempotent, but on its own a
+  // `set(..., {merge:true})` would silently overwrite a FINISHED session with
+  // a fresh open one — so the same period could be re-run again and again,
+  // each run taking attendance for a class hour that already happened. That is
+  // not a window being re-opened, it is a second attendance for the same
+  // period.
+  //
+  //  - still open  -> return the SAME session unchanged (idempotent double-tap;
+  //                   deliberately does not extend closes_at)
+  //  - finished    -> refuse. The period is done for today.
+  const sessionId = `${sectionId}_${date}_P${period_no}`;
+  const existingSnap = await db.doc(`attendance_sessions/${sessionId}`).get();
+  if (existingSnap.exists) {
+    const ex = existingSnap.data();
+    const stillOpen =
+      ex.status === "open" && ex.closes_at && ex.closes_at.toMillis() > Date.now();
+    if (stillOpen) {
+      return {
+        session_id: sessionId,
+        period_no,
+        date,
+        resolved_venue_id: ex.resolved_venue_id ?? ex.classroom_id,
+        venue_source: ex.venue_source ?? "timetable",
+        closes_at_ms: ex.closes_at.toMillis(),
+        window_minutes: windowMin,
+        staff_palm_score: score,
+        already_open: true,
+      };
+    }
+    throw new HttpsError("failed-precondition", "period_already_completed");
+  }
+
+  // create(), not set(): it fails atomically if the document already exists,
+  // which closes the race between the existence check above and this write.
+  // Two simultaneous taps cannot both produce a window.
+  const sessionPayload = {
     session_id: sessionId,
-    section: section_id,
-    section_id,
+    // `section` is the NORMALIZED id ("F"). Students carry the "CSE-F"
+    // spelling on their profile, so the client looks a session up with a
+    // whereIn over BOTH spellings (see AttendanceService.openSessionFor) —
+    // otherwise the advisor's session was open and every student in the room
+    // was still told "no open session".
+    section: sectionId,
+    section_id: sectionId,
     date,
     period_no,
     classroom_id: venue.venueId,
@@ -1251,7 +1508,23 @@ export const openSession = onCall(async (request) => {
     closes_at: closesAt,
     status: "open",
     year: section.year,
-  }, { merge: true });
+    // Self-calibrating room boundary anchor (BUILD BRIEF Part 2) — only set
+    // when the advisor's client actually sent a scan; students are matched
+    // against this in preference to the stale walk-around fingerprint.
+    ...(advisorWifiScan && advisorWifiScan.length
+      ? { anchor_scan: advisorWifiScan.slice(0, 8), anchor_taken_at: now }
+      : {}),
+  };
+  try {
+    await db.doc(`attendance_sessions/${sessionId}`).create(sessionPayload);
+  } catch (e) {
+    // 6 = ALREADY_EXISTS. Someone opened this period between our read and our
+    // write; the period is taken either way.
+    if (e.code === 6) {
+      throw new HttpsError("failed-precondition", "period_already_completed");
+    }
+    throw e;
+  }
 
   return {
     session_id: sessionId,
@@ -1274,19 +1547,24 @@ export const openSession = onCall(async (request) => {
 // shipping them both bloats the payload and hands an attacker the target.
 export const getDayPlan = onCall(async (request) => {
   requireAuth(request);
-  const { section_id, date: reqDate, known_version } = request.data || {};
-  if (!section_id) throw new HttpsError("invalid-argument", "Missing section_id.");
+  const { section_id: rawSectionId, date: reqDate, known_version } = request.data || {};
+  if (!rawSectionId) throw new HttpsError("invalid-argument", "Missing section_id.");
+  // "F" and "CSE-F" name the same section — see normalizeSectionId. Every path
+  // below (the section doc, the day_plans doc, regenerateDayPlan's internal
+  // paths) must agree on ONE spelling or this function can write to one
+  // document and read from another.
+  const sectionId = normalizeSectionId(rawSectionId);
 
-  const section = await loadSection(db, section_id);
+  const section = await loadSection(db, sectionId);
   if (!isYear3Section(section)) {
     throw new HttpsError("failed-precondition", "Day plans are year-3 only.");
   }
   const date = reqDate || campusNow().date;
 
-  const ref = db.doc(`day_plans/${section_id}_${date}`);
+  const ref = db.doc(`day_plans/${sectionId}_${date}`);
   let snap = await ref.get();
   if (!snap.exists) {
-    const built = await regenerateDayPlan(db, { sectionId: section_id, date });
+    const built = await regenerateDayPlan(db, { sectionId, date });
     if (!built) throw new HttpsError("failed-precondition", "Cannot build a day plan for this section.");
     snap = await ref.get();
   }
@@ -1335,9 +1613,7 @@ async function requireSectionAuthority(request, sectionId, { allow = ["advisor",
     return { uid, staff, section };
   }
   // advisor
-  const owns =
-    (Array.isArray(staff.advisor_of) && staff.advisor_of.includes(sectionId)) ||
-    section.advisor_uid === uid;
+  const owns = staffOwnsSection(staff, sectionId) || section.advisor_uid === uid;
   if (!owns) throw new HttpsError("permission-denied", "Not your section.");
   return { uid, staff, section };
 }
@@ -1355,12 +1631,16 @@ async function requireFingerprintedVenue(venueId) {
 
 // ── setVenueOverride (req 1) ─────────────────────────────────────────────────
 export const setVenueOverride = onCall(async (request) => {
-  const { section_id, date, period_no, venue_id, reason, clear } = request.data || {};
-  if (!section_id || !date || period_no == null) {
+  const { section_id: rawSectionId, date, period_no, venue_id, reason, clear } = request.data || {};
+  if (!rawSectionId || !date || period_no == null) {
     throw new HttpsError("invalid-argument", "Missing section_id, date or period_no.");
   }
-  const { uid } = await requireSectionAuthority(request, section_id);
-  const ref = db.doc(`venue_overrides/${section_id}_${date}_${period_no}`);
+  const { uid, section } = await requireSectionAuthority(request, rawSectionId);
+  // section.id is the NORMALIZED form (requireSectionAuthority -> loadSection
+  // resolved it) — use it, not rawSectionId, so this always writes to the same
+  // path regardless of which spelling the caller sent.
+  const sectionId = section.id;
+  const ref = db.doc(`venue_overrides/${sectionId}_${date}_${period_no}`);
 
   if (clear) {
     await ref.delete();
@@ -1368,22 +1648,24 @@ export const setVenueOverride = onCall(async (request) => {
     if (!venue_id) throw new HttpsError("invalid-argument", "Missing venue_id.");
     await requireFingerprintedVenue(venue_id);
     await ref.set({
-      section_id, date, period_no: Number(period_no), venue_id,
+      section_id: sectionId, date, period_no: Number(period_no), venue_id,
       reason: reason ?? null, set_by_uid: uid, set_at: new Date().toISOString(),
     });
   }
-  const plan = await regenerateDayPlan(db, { sectionId: section_id, date });
+  const plan = await regenerateDayPlan(db, { sectionId, date });
   return { ok: true, day_plan_version: plan?.version ?? null };
 });
 
 // ── setStaffSubstitution (req 3) ─────────────────────────────────────────────
 export const setStaffSubstitution = onCall(async (request) => {
-  const { section_id, date, period_no, substitute_staff_uid, original_staff_uid, clear } = request.data || {};
-  if (!section_id || !date || period_no == null) {
+  const { section_id: rawSectionId, date, period_no, substitute_staff_uid, original_staff_uid, clear } =
+    request.data || {};
+  if (!rawSectionId || !date || period_no == null) {
     throw new HttpsError("invalid-argument", "Missing section_id, date or period_no.");
   }
-  const { uid } = await requireSectionAuthority(request, section_id);
-  const ref = db.doc(`staff_substitutions/${section_id}_${date}_${period_no}`);
+  const { uid, section } = await requireSectionAuthority(request, rawSectionId);
+  const sectionId = section.id; // normalized — see setVenueOverride
+  const ref = db.doc(`staff_substitutions/${sectionId}_${date}_${period_no}`);
 
   if (clear) {
     await ref.delete();
@@ -1392,12 +1674,12 @@ export const setStaffSubstitution = onCall(async (request) => {
     const sub = await db.doc(`staff/${substitute_staff_uid}`).get();
     if (!sub.exists) throw new HttpsError("not-found", "Substitute is not a staff member.");
     await ref.set({
-      section_id, date, period_no: Number(period_no),
+      section_id: sectionId, date, period_no: Number(period_no),
       original_staff_uid: original_staff_uid ?? null,
       substitute_staff_uid, set_by_uid: uid, set_at: new Date().toISOString(),
     });
   }
-  const plan = await regenerateDayPlan(db, { sectionId: section_id, date });
+  const plan = await regenerateDayPlan(db, { sectionId, date });
   return { ok: true, day_plan_version: plan?.version ?? null };
 });
 
@@ -1405,11 +1687,12 @@ export const setStaffSubstitution = onCall(async (request) => {
 // Whole-day: applies to every period that day, which is why it sits at the top
 // of the venue precedence order.
 export const setODAssignment = onCall(async (request) => {
-  const { section_id, date, student_id, venue_id, reason, clear } = request.data || {};
-  if (!section_id || !date || !student_id) {
+  const { section_id: rawSectionId, date, student_id, venue_id, reason, clear } = request.data || {};
+  if (!rawSectionId || !date || !student_id) {
     throw new HttpsError("invalid-argument", "Missing section_id, date or student_id.");
   }
-  const { uid } = await requireSectionAuthority(request, section_id);
+  const { uid, section } = await requireSectionAuthority(request, rawSectionId);
+  const sectionId = section.id; // normalized — see setVenueOverride
   const ref = db.doc(`od_assignments/${date}_${student_id}`);
 
   if (clear) {
@@ -1417,12 +1700,15 @@ export const setODAssignment = onCall(async (request) => {
   } else {
     if (!venue_id) throw new HttpsError("invalid-argument", "Missing venue_id.");
     await requireFingerprintedVenue(venue_id);
+    // Stored NORMALIZED — buildDayPlan's OD query filters
+    // `where("section_id","==",sectionId)` using the same normalized form, so
+    // this has to match it or the OD entry would silently never be found.
     await ref.set({
-      student_id, section_id, date, venue_id,
+      student_id, section_id: sectionId, date, venue_id,
       reason: reason ?? null, set_by_uid: uid, set_at: new Date().toISOString(),
     });
   }
-  const plan = await regenerateDayPlan(db, { sectionId: section_id, date });
+  const plan = await regenerateDayPlan(db, { sectionId, date });
   return { ok: true, day_plan_version: plan?.version ?? null };
 });
 
@@ -1430,12 +1716,14 @@ export const setODAssignment = onCall(async (request) => {
 // The recurring weekly default. Regenerates the CURRENT day's plan; future days
 // are built on demand by getDayPlan, so they pick this up automatically.
 export const setTimetableEntry = onCall(async (request) => {
-  const { section_id, weekday, period_no, venue_id, subject, staff_uid, clear } = request.data || {};
-  if (!section_id || weekday == null || period_no == null) {
+  const { section_id: rawSectionId, weekday, period_no, venue_id, subject, staff_uid, clear } =
+    request.data || {};
+  if (!rawSectionId || weekday == null || period_no == null) {
     throw new HttpsError("invalid-argument", "Missing section_id, weekday or period_no.");
   }
-  await requireSectionAuthority(request, section_id);
-  const ref = db.doc(`timetable/${section_id}/entries/${weekday}_${period_no}`);
+  const { section } = await requireSectionAuthority(request, rawSectionId);
+  const sectionId = section.id; // normalized — see setVenueOverride
+  const ref = db.doc(`timetable/${sectionId}/entries/${weekday}_${period_no}`);
 
   if (clear) {
     await ref.delete();
@@ -1443,12 +1731,12 @@ export const setTimetableEntry = onCall(async (request) => {
     if (!venue_id) throw new HttpsError("invalid-argument", "Missing venue_id.");
     await requireFingerprintedVenue(venue_id);
     await ref.set({
-      section_id, weekday: Number(weekday), period_no: Number(period_no),
+      section_id: sectionId, weekday: Number(weekday), period_no: Number(period_no),
       venue_id, subject: subject ?? null, staff_uid: staff_uid ?? null,
       updated_at: new Date().toISOString(),
     }, { merge: true });
   }
-  const plan = await regenerateDayPlan(db, { sectionId: section_id, date: campusNow().date });
+  const plan = await regenerateDayPlan(db, { sectionId, date: campusNow().date });
   return { ok: true, day_plan_version: plan?.version ?? null };
 });
 
@@ -1489,10 +1777,35 @@ export const setScheduleTemplate = onCall(async (request) => {
 // gates, same model-version gate; only the destination document differs.
 export const enrollStaffPalm = onCall(async (request) => {
   const { uid } = requireAuth(request);
-  const { embedding, hand_side, model_version, illumination, pose } = request.data || {};
+  const { embedding, embeddings, hand_side, model_version, illumination, pose } =
+    request.data || {};
 
   if (!Array.isArray(embedding) || embedding.length !== 256) {
     throw new HttpsError("invalid-argument", "Embedding must be 256 floats.");
+  }
+
+  // MULTI-TEMPLATE: the per-pass vectors kept SEPARATE, each with the lighting
+  // it was captured under — the same payload student enrolment stores. Staff
+  // previously stored only the averaged `embedding`, which is one blurred
+  // vector that matches no single condition well; verification then took the
+  // full false-reject hit. Optional, so an older app build that sends only
+  // `embedding` still enrols successfully.
+  const cleanTemplates = [];
+  if (Array.isArray(embeddings)) {
+    for (const e of embeddings) {
+      const vec = e?.vec ?? e?.embedding;
+      if (!Array.isArray(vec) || vec.length !== 256) continue;
+      cleanTemplates.push({
+        vec,
+        hand_side,
+        model_version,
+        enroll_luma_mean:
+          typeof e.enroll_luma_mean === "number" ? e.enroll_luma_mean : null,
+        enroll_luma_std:
+          typeof e.enroll_luma_std === "number" ? e.enroll_luma_std : null,
+        source: "enrollment",
+      });
+    }
   }
   if (!["left", "right"].includes(hand_side)) {
     throw new HttpsError("invalid-argument", "hand_side must be left or right.");
@@ -1508,7 +1821,12 @@ export const enrollStaffPalm = onCall(async (request) => {
 
   await db.doc(`staff/${uid}`).set({
     palm: {
+      // Kept for backward compatibility: anything still reading a single
+      // vector (an older app build's `palmEnrolled` check) keeps working.
       embedding, hand_side, model_version,
+      // What openSession actually scores against now, when present.
+      ...(cleanTemplates.length ? { embeddings: cleanTemplates } : {}),
+      embedding_count: cleanTemplates.length || 1,
       enrolled_at: new Date().toISOString(),
       enroll_illumination: illumination ?? null,
       enroll_pose: pose ?? null,
@@ -1516,5 +1834,9 @@ export const enrollStaffPalm = onCall(async (request) => {
     updated_at: new Date().toISOString(),
   }, { merge: true });
 
-  return { ok: true, model_version: modelVersion };
+  return {
+    ok: true,
+    model_version: modelVersion,
+    template_count: cleanTemplates.length || 1,
+  };
 });

@@ -12,6 +12,7 @@ import '../providers/providers.dart';
 import '../services/attendance_service.dart';
 import '../services/location_service.dart';
 import '../services/wifi_scan_service.dart';
+import '../services/wire_codec.dart';
 import '../widgets/glassmorphic_card.dart';
 import '../widgets/particle_background.dart';
 
@@ -64,6 +65,7 @@ class _AttendanceScreenState extends ConsumerState<AttendanceScreen> {
       // it with model_version_mismatch — so route to re-enrollment here rather
       // than letting the student scan and fail at the classroom door.
       final cfg = await ref.read(deployConfigProvider.future);
+      if (!mounted) return;
       if (profile == null || !profile.isUsableWith(cfg.modelVersion)) {
         setState(() {
           _step = _Step.notEnrolled;
@@ -84,6 +86,7 @@ class _AttendanceScreenState extends ConsumerState<AttendanceScreen> {
 
       setState(() => _statusLine = 'Checking for an open session…');
       final session = await ref.read(attendanceServiceProvider).openSessionFor(section);
+      if (!mounted) return;
       if (session == null) {
         setState(() => _step = _Step.noSession);
         return;
@@ -91,6 +94,7 @@ class _AttendanceScreenState extends ConsumerState<AttendanceScreen> {
       _session = session;
       setState(() => _step = _Step.ready);
     } catch (e) {
+      if (!mounted) return;
       setState(() {
         _step = _Step.error;
         _errorMsg = e.toString();
@@ -108,6 +112,7 @@ class _AttendanceScreenState extends ConsumerState<AttendanceScreen> {
 
     // 1. Wi-Fi (primary presence signal) — surface specific fixes on failure.
     final wifi = await ref.read(wifiScanServiceProvider).scan();
+    if (!mounted) return;
     if (!wifi.ok) {
       setState(() {
         _step = _Step.error;
@@ -135,21 +140,28 @@ class _AttendanceScreenState extends ConsumerState<AttendanceScreen> {
     // 2. GPS (coarse campus sanity check + mock-location risk flag).
     setState(() => _statusLine = 'Checking location…');
     final loc = await ref.read(locationServiceProvider).current();
+    if (!mounted) return;
     // GPS failure is non-fatal here — the server treats GPS as a coarse check;
     // Wi-Fi is what actually gates. Pass whatever we have.
     final GpsReading? gps = loc.reading;
 
-    // 3. Nonce (replay protection).
-    setState(() => _statusLine = 'Preparing secure submission…');
-    final String nonce;
+    // 3. Idempotency key — generated locally, no server round trip. Replaces
+    // the old fetch-a-nonce-then-submit pair (BUILD BRIEF §1.4): on a weak
+    // link the fetch was as likely to fail as the submit itself, so cutting
+    // it removes a whole round trip from the critical path. Replay
+    // protection is unchanged — the server still enforces the session
+    // window, one-record-per-student-per-session, and a captured-payload
+    // reuse check keyed on the probe bytes; see submitAttendance.
+    final String idempotencyKey = WireCodec.newIdempotencyKey();
     final String deviceId;
     try {
-      nonce = await ref.read(attendanceServiceProvider).requestNonce();
       deviceId = await ref.read(deviceServiceProvider).deviceId();
+      if (!mounted) return;
     } catch (e) {
+      if (!mounted) return;
       setState(() {
         _step = _Step.error;
-        _errorMsg = 'Could not reach the attendance server. Check your connection.';
+        _errorMsg = 'Could not prepare the submission. Please try again.';
       });
       return;
     }
@@ -163,6 +175,7 @@ class _AttendanceScreenState extends ConsumerState<AttendanceScreen> {
       '/capture',
       arguments: {'mode': 'attendance', 'handSide': profile.handSide},
     );
+    if (!mounted) return;
     if (captured is! Map) {
       // User backed out of capture.
       setState(() => _step = _Step.ready);
@@ -185,7 +198,7 @@ class _AttendanceScreenState extends ConsumerState<AttendanceScreen> {
     try {
       final decision = await ref.read(attendanceServiceProvider).submit(
             sessionId: session.sessionId,
-            nonce: nonce,
+            idempotencyKey: idempotencyKey,
             probeEmbedding: template,
             handSide: profile.handSide,
             wifi: wifi.aps,
@@ -204,6 +217,7 @@ class _AttendanceScreenState extends ConsumerState<AttendanceScreen> {
         });
       }
     } catch (e) {
+      if (!mounted) return;
       setState(() {
         _step = _Step.error;
         _errorMsg = 'Submission failed. Please try again.';

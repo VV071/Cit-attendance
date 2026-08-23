@@ -40,13 +40,23 @@ class Classroom {
   final String classroomId;
   final String? building;
   final String? room;
-  final int? floor;
+  final String? floor; // free text: '2', 'G', 'LG' — not always numeric
   final double? latitude;
   final double? longitude;
   final double campusRadiusM;
   final List<WifiAp> wifiFingerprint;
   final int minBssidMatches;
   final DateTime? updatedAt;
+  final bool isLab;
+  final int rssiTolerance;
+
+  // Self-calibrating Wi-Fi boundary (BUILD BRIEF Part 2) — server-written
+  // only, never sent back on save. `boundaryDb` is null until the venue has
+  // enough accepted-attendance samples to learn one; the server falls back
+  // to a sane default in the meantime, so a null here is not an error state.
+  final double? boundaryDb;
+  final int boundarySamples;
+  final bool wifiIndiscriminate;
 
   const Classroom({
     required this.classroomId,
@@ -59,6 +69,11 @@ class Classroom {
     this.wifiFingerprint = const [],
     this.minBssidMatches = 2,
     this.updatedAt,
+    this.isLab = false,
+    this.rssiTolerance = 12,
+    this.boundaryDb,
+    this.boundarySamples = 0,
+    this.wifiIndiscriminate = false,
   });
 
   bool get isFingerprinted => wifiFingerprint.isNotEmpty;
@@ -73,6 +88,8 @@ class Classroom {
         'campus_radius_m': campusRadiusM,
         'wifi_fingerprint': wifiFingerprint.map((a) => a.toMap()).toList(),
         'min_bssid_matches': minBssidMatches,
+        'is_lab': isLab,
+        'rssi_tolerance': rssiTolerance,
         'updated_at': (updatedAt ?? DateTime.now()).toIso8601String(),
       };
 
@@ -80,7 +97,7 @@ class Classroom {
         classroomId: d['classroom_id'] as String,
         building: d['building'] as String?,
         room: d['room'] as String?,
-        floor: (d['floor'] as num?)?.toInt(),
+        floor: d['floor'] as String?,
         latitude: (d['latitude'] as num?)?.toDouble(),
         longitude: (d['longitude'] as num?)?.toDouble(),
         campusRadiusM: (d['campus_radius_m'] as num?)?.toDouble() ?? 300,
@@ -88,6 +105,11 @@ class Classroom {
             .map((e) => WifiAp.fromMap((e as Map).cast<String, dynamic>()))
             .toList(),
         minBssidMatches: (d['min_bssid_matches'] as num?)?.toInt() ?? 2,
+        isLab: d['is_lab'] as bool? ?? false,
+        rssiTolerance: (d['rssi_tolerance'] as num?)?.toInt() ?? 12,
         updatedAt: _coerceTimestamp(d['updated_at']),
+        boundaryDb: (d['boundary_db'] as num?)?.toDouble(),
+        boundarySamples: (d['boundary_samples'] as num?)?.toInt() ?? 0,
+        wifiIndiscriminate: d['wifi_indiscriminate'] as bool? ?? false,
       );
 }

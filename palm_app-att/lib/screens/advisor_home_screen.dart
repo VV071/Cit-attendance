@@ -9,6 +9,7 @@ import '../providers/providers.dart';
 import '../services/staff_service.dart';
 import '../widgets/glassmorphic_card.dart';
 import '../widgets/particle_background.dart';
+import '../widgets/staff_setup_checklist.dart';
 
 /// Advisor/admin home (spec §7). Open an attendance window for a section, watch
 /// the live marked list as students submit, close early, and manually mark
@@ -33,8 +34,51 @@ class _AdvisorHomeScreenState extends ConsumerState<AdvisorHomeScreen> {
     WidgetsBinding.instance.addPostFrameCallback((_) => _load());
   }
 
+  static String? _primarySection(StaffProfile s) =>
+      s.section ?? (s.sections.isNotEmpty ? s.sections.first : null);
+
+  /// Push a route and re-read this screen's state when it returns.
+  ///
+  /// Everything reachable from here can change what this screen shows: opening
+  /// a period creates a session, fingerprinting a venue and setting a timetable
+  /// both complete checklist items. Without the reload the screen keeps
+  /// rendering its initState snapshot and appears frozen.
+  Future<void> _pushThenReload(String route, {Object? arguments}) async {
+    await Navigator.of(context).pushNamed(route, arguments: arguments);
+    if (!mounted) return;
+    await _load();
+  }
+
+  /// One Firestore listener per session id, cached. Recreating the stream on
+  /// each rebuild would re-subscribe constantly.
+  String? _liveStreamKey;
+  Stream<List<AttendanceRecord>>? _liveStreamCache;
+
+  Stream<List<AttendanceRecord>> _liveStream(String sessionId) {
+    if (_liveStreamKey != sessionId || _liveStreamCache == null) {
+      _liveStreamKey = sessionId;
+      _liveStreamCache =
+          ref.read(sessionServiceProvider).liveRecords(sessionId).asBroadcastStream();
+    }
+    return _liveStreamCache!;
+  }
+
+  /// Re-entrancy guard. `_load` is reachable from initState, every
+  /// _pushThenReload, the RefreshIndicator and the checklist's onRefresh — and
+  /// they overlap in practice. Without this they stack and fight.
+  bool _loadInFlight = false;
+
   Future<void> _load() async {
-    setState(() => _loading = true);
+    if (_loadInFlight) return;
+    _loadInFlight = true;
+    // NOTE: deliberately does NOT set `_loading = true` here.
+    //
+    // `_loading` swaps the whole body for a spinner. Doing that on a REFRESH
+    // tore down the RefreshIndicator that was driving the refresh, so it never
+    // settled and immediately re-fired — the "continuous refresh" spinner.
+    // The full-screen spinner is only correct for the very first load, when
+    // there is genuinely nothing to show yet; a refresh keeps the current
+    // content on screen and just swaps it when the new data lands.
     // staffProfileProvider is a FutureProvider — `ref.read(...future)` alone
     // returns whatever it fetched once and cached. If an admin edits this
     // staff doc (e.g. assigns a section/classroom via the seed script) while
@@ -43,11 +87,23 @@ class _AdvisorHomeScreenState extends ConsumerState<AdvisorHomeScreen> {
     // "Open attendance" via the guard below. Invalidate first so this screen
     // always sees the current staff doc.
     ref.invalidate(staffProfileProvider);
-    final staff = await ref.read(staffProfileProvider.future);
-    _staff = staff;
-    if (staff != null) {
-      _openSession = await ref.read(sessionServiceProvider).myOpenSession(staff.uid);
+    try {
+      final staff = await ref.read(staffProfileProvider.future);
+      if (!mounted) {
+        _loadInFlight = false;
+        return;
+      }
+      _staff = staff;
+      if (staff != null) {
+        _openSession = await ref.read(sessionServiceProvider).myOpenSession(staff.uid);
+      }
+    } catch (e) {
+      // A failed reload must not leave the screen stuck on its spinner
+      // forever — fall through to clearing _loading below and show whatever
+      // state we already had.
+      debugPrint('[AdvisorHomeScreen] load failed: $e');
     }
+    _loadInFlight = false;
     if (mounted) setState(() => _loading = false);
   }
 
@@ -66,8 +122,10 @@ class _AdvisorHomeScreenState extends ConsumerState<AdvisorHomeScreen> {
             section: staff.section!,
             advisorId: staff.uid,
           );
+      if (!mounted) return;
       setState(() => _openSession = session);
     } catch (e) {
+      if (!mounted) return;
       debugPrint('[AdvisorHomeScreen] openSession failed: $e');
       _snack('Could not open session: $e');
     } finally {
@@ -81,6 +139,7 @@ class _AdvisorHomeScreenState extends ConsumerState<AdvisorHomeScreen> {
     setState(() => _busy = true);
     try {
       await ref.read(sessionServiceProvider).closeSession(s.sessionId);
+      if (!mounted) return;
       setState(() => _openSession = null);
     } finally {
       if (mounted) setState(() => _busy = false);
@@ -141,27 +200,42 @@ class _AdvisorHomeScreenState extends ConsumerState<AdvisorHomeScreen> {
               // can palm-verify and start a period's 5-minute student window
               // (build brief §5). A section that is not year 3 gets a plain
               // refusal from the server rather than a different screen.
+              // EVERY push here awaits and then re-loads. This screen's whole
+              // state (open session, setup checklist) is a snapshot taken in
+              // initState, so without re-reading on return, opening a period —
+              // or fingerprinting a venue, or setting a timetable — left the
+              // screen showing exactly what it showed before, which reads as
+              // "nothing happened".
               IconButton(
                 tooltip: 'Open a period (Year 3)',
                 icon: const Icon(Icons.schedule, color: AppTheme.accentCyan),
-                onPressed: () => Navigator.of(context).pushNamed(
+                onPressed: () => _pushThenReload(
                   '/open-period',
-                  arguments: {
-                    'sectionId': staff.section ??
-                        (staff.sections.isNotEmpty ? staff.sections.first : null),
-                  },
+                  arguments: {'sectionId': _primarySection(staff)},
                 ),
               ),
               IconButton(
                 tooltip: 'Section roster',
                 icon: const Icon(Icons.group_add_outlined, color: AppTheme.accentCyan),
-                onPressed: () => Navigator.of(context).pushNamed('/assign-students'),
+                onPressed: () => _pushThenReload('/assign-students'),
               ),
-              if (staff.isAdmin)
+              IconButton(
+                tooltip: 'Timetable',
+                icon: const Icon(Icons.calendar_month_outlined, color: AppTheme.accentCyan),
+                onPressed: () => _pushThenReload(
+                  '/timetable-edit',
+                  arguments: {'sectionId': _primarySection(staff)},
+                ),
+              ),
+              // Any staff member can register and fingerprint a venue — see
+              // StaffProfile.canManageVenues. This used to be admin-only, which
+              // after the role migration meant NOBODY, because no account holds
+              // the legacy 'admin' role any more.
+              if (staff.canManageVenues)
                 IconButton(
-                  tooltip: 'Classroom Wi-Fi setup',
+                  tooltip: 'Add / fingerprint a venue',
                   icon: const Icon(Icons.wifi_find_outlined, color: AppTheme.accentCyan),
-                  onPressed: () => Navigator.of(context).pushNamed('/wifi-fingerprint'),
+                  onPressed: () => _pushThenReload('/wifi-fingerprint'),
                 ),
               IconButton(
                 tooltip: 'Sign out',
@@ -176,10 +250,37 @@ class _AdvisorHomeScreenState extends ConsumerState<AdvisorHomeScreen> {
         ),
         Padding(
           padding: const EdgeInsets.symmetric(horizontal: AppTheme.spacingMd),
-          child: _sessionCard(staff),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              // The setup checklist always renders (and collapses to nothing
+              // once everything is done) — see StaffSetupChecklist. It is what
+              // replaces a bare "missing a section or classroom" snack bar with
+              // concrete, actionable steps.
+              StaffSetupChecklist(staff: staff, onRefresh: _load),
+              const SizedBox(height: AppTheme.spacingMd),
+              // The LEGACY single-classroom session flow only makes sense for
+              // an account that still has classroom_id set (pre-dates the
+              // year-3 venue-resolution build). New/migrated advisors never
+              // have one — for them this button always failed with "missing a
+              // section or classroom", because that field is deliberately no
+              // longer populated: the venue now comes from the timetable. Hide
+              // it entirely rather than offer an action that cannot succeed.
+              if (staff.classroomId != null) _sessionCard(staff),
+            ],
+          ),
         ),
         const SizedBox(height: AppTheme.spacingMd),
-        Expanded(child: _liveList()),
+        // Pull-to-refresh: the last resort when anything on this screen looks
+        // stale. Everything here is a point-in-time snapshot, so give the user
+        // a way to force a re-read rather than making them navigate away and
+        // back.
+        Expanded(
+          child: RefreshIndicator(
+            onRefresh: _load,
+            child: _liveList(),
+          ),
+        ),
       ],
     );
   }
@@ -221,20 +322,50 @@ class _AdvisorHomeScreenState extends ConsumerState<AdvisorHomeScreen> {
     );
   }
 
+  /// A centred message that is still scrollable, so the RefreshIndicator above
+  /// can be pulled in empty and error states too — which is precisely when the
+  /// user wants to retry.
+  Widget _scrollableMessage(String text, {Color? color}) => ListView(
+        physics: const AlwaysScrollableScrollPhysics(),
+        padding: const EdgeInsets.all(AppTheme.spacingLg),
+        children: [
+          SizedBox(height: MediaQuery.of(context).size.height * 0.15),
+          Text(
+            text,
+            textAlign: TextAlign.center,
+            style: AppTheme.bodyMedium.copyWith(color: color),
+          ),
+        ],
+      );
+
   Widget _liveList() {
     final session = _openSession;
     if (session == null) {
-      return Center(
-        child: Text('Open a session to see students marked live.',
-            style: AppTheme.bodyMedium),
-      );
+      return _scrollableMessage(
+          'Open a session to see students marked live.\n\nPull down to refresh.');
     }
     return StreamBuilder<List<AttendanceRecord>>(
-      stream: ref.read(sessionServiceProvider).liveRecords(session.sessionId),
+      // Built from a cached stream keyed on the session id (see _liveStream).
+      // Calling liveRecords() inline here created a NEW Firestore listener on
+      // every setState — and this screen setStates on a 1 Hz-ish cadence — so
+      // the live list flickered and burned reads.
+      stream: _liveStream(session.sessionId),
       builder: (context, snap) {
+        // A stream error rendered as "No submissions yet…", which is
+        // indistinguishable from a working-but-empty session. A permission or
+        // index failure would have looked exactly like a quiet classroom.
+        if (snap.hasError) {
+          return _scrollableMessage(
+            'Could not load the live list: ${snap.error}',
+            color: AppTheme.warningAmber,
+          );
+        }
+        if (snap.connectionState == ConnectionState.waiting && !snap.hasData) {
+          return const Center(child: CircularProgressIndicator());
+        }
         final records = snap.data ?? [];
         if (records.isEmpty) {
-          return Center(child: Text('No submissions yet…', style: AppTheme.bodyMedium));
+          return _scrollableMessage('No submissions yet…');
         }
         return ListView.builder(
           padding: const EdgeInsets.symmetric(horizontal: AppTheme.spacingMd),

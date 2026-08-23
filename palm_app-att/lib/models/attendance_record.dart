@@ -58,6 +58,13 @@ class AttendanceRecord {
         // records still render a message instead of the generic fallback.
         'section_not_in_pilot' =>
           'Palm attendance was not enabled for this section at the time.',
+        'invalid_nonce' => 'Session expired — the student needs to try again.',
+        'replayed_capture' =>
+          'A previously used scan was resubmitted — the student needs to '
+              'scan their palm again.',
+        'wifi_dominant_ap_missing' =>
+          "Didn't see the room's main access point at all — likely the "
+              'wrong room or Wi-Fi/Location was off.',
         _ => 'Attendance could not be verified.',
       };
 

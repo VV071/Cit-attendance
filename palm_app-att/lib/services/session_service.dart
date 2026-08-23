@@ -4,6 +4,7 @@ import 'firestore_ref.dart';
 
 import '../models/attendance_record.dart';
 import '../models/attendance_session.dart';
+import 'timetable_service.dart';
 
 /// Advisor-side session control (spec §7). The advisor opens an attendance
 /// window for their section, watches the live marked list, closes early, and
@@ -46,15 +47,60 @@ class SessionService {
     await _sessions.doc(sessionId).update({'status': 'closed'});
   }
 
-  /// The advisor's currently open session, if any.
+  /// The advisor's currently open session — one that is BOTH flagged open and
+  /// still inside its window.
+  ///
+  /// `status` alone is not enough. Nothing ever flips it to "closed" when the
+  /// window lapses (the server only checks `closes_at` at submit time), so a
+  /// finished session stayed "open" for ever. That made the period screen show
+  /// "Session live" against every period and refuse to open a new one —
+  /// permanently, until someone closed it by hand.
+  ///
+  /// Expired ones are closed here, lazily, as they are found. That keeps the
+  /// data honest without needing a scheduled job, and it is safe to race: two
+  /// clients writing status="closed" is idempotent.
   Future<AttendanceSession?> myOpenSession(String advisorId) async {
     final snap = await _sessions
         .where('advisor_id', isEqualTo: advisorId)
         .where('status', isEqualTo: 'open')
-        .limit(1)
         .get();
-    if (snap.docs.isEmpty) return null;
-    return AttendanceSession.fromFirestore(snap.docs.first.data(), snap.docs.first.id);
+    AttendanceSession? live;
+    for (final d in snap.docs) {
+      final s = AttendanceSession.fromFirestore(d.data(), d.id);
+      if (s.isOpen) {
+        live ??= s;
+      } else {
+        // Lapsed but still flagged open — tidy it up so it stops blocking.
+        try {
+          await d.reference.update({'status': 'closed'});
+        } catch (_) {
+          // Best effort. A failure here must not stop us returning the live
+          // session (or null), which is what the UI actually needs.
+        }
+      }
+    }
+    return live;
+  }
+
+  /// Every session already created for a section on a date, whatever its
+  /// status.
+  ///
+  /// A period gets ONE attendance window per day: once its window has run, the
+  /// server refuses to open it again (`period_already_completed`). The period
+  /// list needs to show that BEFORE the advisor palm-verifies, otherwise the
+  /// only way to discover a period is spent is to scan and be refused.
+  Future<List<AttendanceSession>> sessionsOn(String section, String date) async {
+    final wanted = <String>{
+      section,
+      TimetableService.normalizeSectionId(section),
+    }.toList();
+    final snap = await _sessions
+        .where('section', whereIn: wanted)
+        .where('date', isEqualTo: date)
+        .get();
+    return snap.docs
+        .map((d) => AttendanceSession.fromFirestore(d.data(), d.id))
+        .toList();
   }
 
   /// Live marked list for a session (attendance records as they land).

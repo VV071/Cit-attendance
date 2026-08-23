@@ -38,11 +38,15 @@ class _SplashScreenState extends ConsumerState<SplashScreen>
       setState(() => _status = 'Loading model config…');
       await ref.read(deployConfigProvider.future);
 
-      // Load ONNX model
+      // Load ONNX model. Model load is slow (a 12 MB ONNX graph); the user can
+      // background or kill the app mid-way, so each status update after an
+      // await needs the guard.
+      if (!mounted) return;
       setState(() => _status = 'Loading palm model…');
       await ref.read(palmModelProvider.future);
 
       // Init student profile service
+      if (!mounted) return;
       setState(() => _status = 'Ready');
       await ref.read(studentServiceProvider.future);
 

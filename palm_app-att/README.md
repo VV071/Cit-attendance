@@ -292,6 +292,67 @@ by editing that document; no rebuild or redeploy. Missing/empty means nothing
 is live, and submissions are rejected *explicitly* with
 `section_not_in_pilot`, never silently. Currently: `["CSE-F"]`.
 
+> Superseded for year-3 sections: the pilot allowlist has been removed there
+> in favour of `sections/{id}` assignment by a coordinator/advisor — see
+> `staffOwnsSection` in `functions/index.js`. This subsection describes the
+> path that still runs for years 1/2/4.
+
+### §6c. Wire protocol — packed transport, no nonce round trip
+
+`submitAttendance` and `openSession` accept a packed request
+(`embedding_packed`: int8-per-vector-scale, `wifi_packed`: 6 raw BSSID bytes +
+1 signed RSSI byte per AP — see `functions/wire_codec.js`) alongside the
+original plain-JSON fields, which are kept working for any client still on the
+old protocol. int8 was adopted only after measuring round-trip cosine against
+every embedding actually stored in the project (min 0.999961, bar was
+`> 0.999` — `scratchpad/advtest/drift.mjs`); fp16 was the fallback had it not
+cleared that bar.
+
+Replay protection no longer needs a pre-flight `requestNonce` call. The client
+generates an `idempotency_key` (UUIDv4) locally; the server treats the same
+key + same payload as a safe retry (returns the original verdict, does not
+rescore) and the same key + a different payload as a refusal. A captured
+probe resubmitted under a **different** session is caught separately —
+`probe_embedding_hash` reappearing on an already-`present` record for another
+`session_id` is rejected as `replayed_capture`. (Scoped to exclude the current
+session deliberately: an accepted record already in this exact session is the
+ordinary `duplicate` case, which stays `duplicate`.) `requestNonce` and the
+`nonce` field still work, unchanged, for backward compatibility.
+
+### §6d. Self-calibrating Wi-Fi boundary — what this does and does not prove
+
+For a year-3 session, if the advisor's client sent its own Wi-Fi scan when
+opening the session, that scan is stored on the session as `anchor_scan` and
+students are matched against **it** instead of the venue's stored fingerprint
+(`functions/wifi_anchor.js`). The advisor is palm-verified and physically in
+the room moments before students scan, so their reading self-corrects for AP
+replacement, channel changes, time-of-day interference, and crowd absorption
+— none of which a fingerprint captured weeks earlier tracks. A session with no
+anchor (an advisor build that hasn't shipped this, or the scan failed) falls
+back to the stored fingerprint exactly as before.
+
+The match is on the **dominant AP's signal-strength delta**, not BSSID set
+overlap: the anchor's strongest AP must appear in the student's scan
+(`wifi_dominant_ap_missing` if not), within `boundary_db` of its anchor
+strength, corroborated by ≥2 of the anchor's other top-5 APs within a looser
+20 dB. `boundary_db` starts at a generic default (12) and is **learned per
+venue** from the Wi-Fi deltas of attempts that were already accepted on palm —
+i.e. attempts already trusted to be genuinely in the room — recomputed as the
+95th percentile of the last 200 such samples once 100 have accumulated,
+clamped to `[8, 18]`. A venue whose learned p95 reaches 18 is flagged
+`wifi_indiscriminate` (surfaced in the "Add / fingerprint a venue" screen) —
+its own Wi-Fi has as much in-room spread as the gap to its neighbours, so
+Wi-Fi genuinely cannot separate that room from the one next to it. It is not
+silently rejected; attendance there still runs on the default boundary, with
+the flag as a visible caveat rather than a false claim of room-level proof.
+
+**Honest limit, stated once:** this gives **room-level** confidence in a venue
+with a dedicated AP overhead, and **building/floor-level** confidence
+elsewhere. A student in the corridor immediately outside may still pass. The
+real presence anchor is, and remains, the advisor-opened, palm-verified,
+time-boxed session — Wi-Fi is a supporting check layered on top of it, not a
+replacement for it.
+
 ---
 
 ## 7. Firestore schema

@@ -35,7 +35,7 @@ class CaptureScreen extends ConsumerStatefulWidget {
 }
 
 class _CaptureScreenState extends ConsumerState<CaptureScreen>
-    with TickerProviderStateMixin {
+    with TickerProviderStateMixin, WidgetsBindingObserver {
   CameraController? _camera;
   cap.CaptureController? _captureCtrl;
   StreamSubscription<cap.CaptureProgress>? _progressSub;
@@ -94,12 +94,98 @@ class _CaptureScreenState extends ConsumerState<CaptureScreen>
       duration: const Duration(milliseconds: 600),
     );
     _ringRepaint = Listenable.merge([_ringRotation, _pulse]);
+    // The camera has to be released and rebuilt around backgrounding — see
+    // didChangeAppLifecycleState.
+    WidgetsBinding.instance.addObserver(this);
     _initCamera();
+  }
+
+  /// Guards against overlapping teardown/rebuild when lifecycle events arrive
+  /// in quick succession (a notification shade pull fires inactive->resumed
+  /// almost instantly, and two _initCamera() calls would leak a controller).
+  bool _reconfiguring = false;
+
+  /// Release the camera on the way out, rebuild it on the way back.
+  ///
+  /// THE BUG THIS FIXES: Android revokes the camera from a backgrounded app.
+  /// The CameraController is left pointing at a dead device, so on resume the
+  /// preview texture renders BLACK and the frame stream never restarts —
+  /// capture appears to hang with no error anywhere. Nothing in Flutter does
+  /// this for you; the controller must be disposed and recreated by hand.
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    super.didChangeAppLifecycleState(state);
+    final cam = _camera;
+    if (cam == null || !cam.value.isInitialized) return;
+    if (_navigating || _reconfiguring) return;
+
+    if (state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden) {
+      _teardownCamera();
+    } else if (state == AppLifecycleState.resumed) {
+      _resumeCamera();
+    }
+  }
+
+  /// Stop the stream and free the device. Safe to call twice.
+  Future<void> _teardownCamera() async {
+    final cam = _camera;
+    _camera = null;
+    // Take CameraPreview OUT OF THE TREE before the controller underneath it is
+    // disposed. Nulling `_camera` alone does not do that: without a rebuild the
+    // already-mounted CameraPreview keeps holding the controller, and the
+    // dispose below then makes it throw "A CameraController was used after
+    // being disposed" — the red error box that replaces the preview the moment
+    // the notification shade is pulled down over a live capture. Rebuilding
+    // into the loading state first means there is no widget left to fault.
+    if (mounted) {
+      setState(() => _initializing = true);
+    }
+    await _progressSub?.cancel();
+    _progressSub = null;
+    _captureCtrl?.stop();
+    if (cam == null) return;
+    try {
+      if (cam.value.isStreamingImages) await cam.stopImageStream();
+    } catch (_) {/* already torn down by the platform */}
+    try {
+      await cam.dispose();
+    } catch (_) {}
+  }
+
+  Future<void> _resumeCamera() async {
+    if (_reconfiguring) return;
+    _reconfiguring = true;
+    try {
+      await _teardownCamera();
+      if (!mounted) return;
+      // A capture that was part-way through cannot simply continue. The passes
+      // already collected were taken before the interruption, under whatever
+      // lighting and position the student had then; splicing post-resume passes
+      // onto them would build a template out of two different sittings, which
+      // is exactly the mixed-condition template this app works to avoid. Start
+      // the scan again and say so.
+      setState(() {
+        _initializing = true;
+        _progress = _progress.copyWith(
+          phase: cap.CapturePhase.capturing,
+          message: 'Restarting scan…',
+        );
+      });
+      await _initCamera();
+    } finally {
+      _reconfiguring = false;
+    }
   }
 
   Future<void> _initCamera() async {
     // Request camera permission
     final status = await Permission.camera.request();
+    // The permission dialog is a long await, and _initCamera now also re-runs
+    // on every background/resume cycle — the screen can be gone by the time
+    // any of this resolves.
+    if (!mounted) return;
     if (!status.isGranted) {
       setState(() {
         _permissionDenied = true;
@@ -111,6 +197,7 @@ class _CaptureScreenState extends ConsumerState<CaptureScreen>
     try {
       // Get available cameras — use back camera (better for palm capture)
       final cameras = await availableCameras();
+      if (!mounted) return;
       if (cameras.isEmpty) {
         setState(() {
           _initializing = false;
@@ -142,7 +229,10 @@ class _CaptureScreenState extends ConsumerState<CaptureScreen>
       // Get capture controller from providers
       _captureCtrl = await ref.read(captureControllerProvider(null).future);
 
-      // Listen to capture progress
+      // Listen to capture progress. Cancel first: _initCamera runs again after
+      // a background/resume cycle, and a second subscription would deliver every
+      // progress event twice.
+      await _progressSub?.cancel();
       _progressSub = _captureCtrl!.progress.listen(_onProgress);
 
       // Start capture engine
@@ -164,13 +254,16 @@ class _CaptureScreenState extends ConsumerState<CaptureScreen>
       _captureCtrl!.start(
         sensorOrientation: cam.sensorOrientation,
         passes: isProbe ? 2 : 4,
-        // Enrollment varies (and VERIFIES) the pose across passes so the
-        // template generalises; attendance holds one pose — the probe needs
-        // to match the template, not add diversity to it.
-        // Pose AND lighting variation are for the STUDENT enrolment only —
-        // they build a template that generalises. A probe must MATCH the
-        // template, so attendance and staff opening hold one pose.
-        varyPose: mode == 'enroll',
+        // Pose AND lighting variation are for ENROLMENT — student or staff.
+        // They are what make the stored templates span conditions instead of
+        // recording one spot; without them four passes captured back-to-back
+        // are four near-identical vectors and multi-template buys nothing.
+        //
+        // 'staff-enroll' was excluded here, so an advisor's template was built
+        // from four passes in one place and then had to match anywhere. A probe
+        // must MATCH its template rather than diversify it, so attendance and
+        // staff opening still hold one pose.
+        varyPose: mode == 'enroll' || mode == 'staff-enroll',
       );
 
       // Start streaming frames to capture controller
@@ -178,8 +271,10 @@ class _CaptureScreenState extends ConsumerState<CaptureScreen>
         _captureCtrl?.onFrame(frame);
       });
 
+      if (!mounted) return;
       setState(() => _initializing = false);
     } catch (e) {
+      if (!mounted) return;
       setState(() {
         _initializing = false;
         _progress = _progress.copyWith(
@@ -297,6 +392,13 @@ class _CaptureScreenState extends ConsumerState<CaptureScreen>
         'illumination': illumination,
         'pose': pose,
         'handSide': handSide,
+        // Staff ENROLMENT needs the per-pass vectors kept separate, exactly as
+        // the student flow does — the averaged `template` alone is the blurred
+        // single vector that made advisors fail to open their own periods. The
+        // probe modes carry them harmlessly; only staff-enroll reads them.
+        'passTemplates': _captureCtrl!.passTemplates,
+        'lightingSpread': _captureCtrl!.lightingSpread,
+        'lightingSpreadOk': _captureCtrl!.lightingSpreadOk,
       });
       return;
     }
@@ -319,6 +421,7 @@ class _CaptureScreenState extends ConsumerState<CaptureScreen>
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _progressSub?.cancel();
     _ringRotation.dispose();
     _pulse.dispose();
