@@ -3,6 +3,7 @@ import 'dart:math' as math;
 
 import 'package:camera/camera.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_animate/flutter_animate.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:permission_handler/permission_handler.dart';
@@ -94,6 +95,22 @@ class _CaptureScreenState extends ConsumerState<CaptureScreen>
       duration: const Duration(milliseconds: 600),
     );
     _ringRepaint = Listenable.merge([_ringRotation, _pulse]);
+    // ── Portrait only, for the duration of the scan ────────────────────────
+    //
+    // The analysis pipeline rotates each frame by the camera's SENSOR
+    // orientation (`cam.sensorOrientation`), which is a fixed property of how
+    // the sensor is mounted — it does not change when the phone is turned.
+    // CameraPreview, by contrast, follows the device orientation. Held in
+    // landscape the two disagree by 90 degrees: the student sees their palm
+    // upright and centred on screen while MediaPipe is handed a sideways hand
+    // it will not find, and the app insists "No palm detected" at a palm that
+    // is plainly there.
+    //
+    // The preview layout below already assumes portrait (it swaps
+    // previewSize's width and height unconditionally), so locking is what the
+    // screen was always written for. Restored in dispose — the lock is for
+    // this screen, not the app.
+    SystemChrome.setPreferredOrientations([DeviceOrientation.portraitUp]);
     // The camera has to be released and rebuilt around backgrounding — see
     // didChangeAppLifecycleState.
     WidgetsBinding.instance.addObserver(this);
@@ -225,6 +242,15 @@ class _CaptureScreenState extends ConsumerState<CaptureScreen>
       );
 
       await _camera!.initialize();
+
+      // Belt and braces with the portrait lock in initState. That sets a
+      // PREFERENCE the OS may decline (tablets, forced-rotation developer
+      // settings, some launchers); this pins what the plugin itself reports and
+      // streams, so the sensor rotation the pipeline assumes stays the one it
+      // actually gets. Not fatal if the platform refuses it.
+      try {
+        await _camera!.lockCaptureOrientation(DeviceOrientation.portraitUp);
+      } catch (_) {/* platform declined — the preference above still stands */}
 
       // Get capture controller from providers
       _captureCtrl = await ref.read(captureControllerProvider(null).future);
@@ -399,6 +425,13 @@ class _CaptureScreenState extends ConsumerState<CaptureScreen>
         'passTemplates': _captureCtrl!.passTemplates,
         'lightingSpread': _captureCtrl!.lightingSpread,
         'lightingSpreadOk': _captureCtrl!.lightingSpreadOk,
+        // How many frames each gate rejected on the way to this template.
+        // A scan that took 400 frames to find 16 acceptable ones and a scan
+        // that sailed through produce the same vector, and until now the
+        // difference was not recorded anywhere — so a student reporting that
+        // scanning "barely works on my phone" could only be answered by
+        // borrowing the phone. See CaptureController.gateStatsPayload.
+        'gateStats': _captureCtrl!.gateStatsPayload(),
       });
       return;
     }
@@ -422,6 +455,9 @@ class _CaptureScreenState extends ConsumerState<CaptureScreen>
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    // Hand rotation back to the rest of the app — the portrait lock set in
+    // initState is for the scan, not a global preference.
+    SystemChrome.setPreferredOrientations(DeviceOrientation.values);
     _progressSub?.cancel();
     _ringRotation.dispose();
     _pulse.dispose();
@@ -608,7 +644,88 @@ class _CaptureScreenState extends ConsumerState<CaptureScreen>
               ),
             ),
           ),
+
+          // Stall advice — see _buildStallPanel.
+          if (_progress.isStalled)
+            Positioned(
+              left: 0,
+              right: 0,
+              bottom: 0,
+              child: _buildStallPanel(),
+            ),
         ],
+      ),
+    );
+  }
+
+  /// Shown only once capture has gone [cap.CaptureController.stallAfter]
+  /// without accepting a single frame.
+  ///
+  /// Until now a student whose phone tripped one gate on every frame had no
+  /// way out and no explanation: the per-frame hint changes several times a
+  /// second, there is no timeout, and the ring simply never fills. They stand
+  /// there until they give up — which is what "can't mark attendance, it
+  /// doesn't detect clearly on my phone" describes from the far side.
+  ///
+  /// So: name the gate that is actually rejecting the frames (the tally knows,
+  /// where a single frame's hint does not), say what to do about it, and offer
+  /// the way out.
+  Widget _buildStallPanel() {
+    return SafeArea(
+      child: Container(
+        margin: const EdgeInsets.all(AppTheme.spacingMd),
+        padding: const EdgeInsets.all(AppTheme.spacingLg),
+        decoration: BoxDecoration(
+          color: Colors.black.withOpacity(0.82),
+          borderRadius: BorderRadius.circular(AppTheme.radiusLg),
+          border: Border.all(color: AppTheme.warningAmber.withOpacity(0.6)),
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                const Icon(Icons.info_outline,
+                    color: AppTheme.warningAmber, size: 20),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    'Scan is not progressing',
+                    style: AppTheme.labelLarge
+                        .copyWith(color: AppTheme.warningAmber),
+                  ),
+                ),
+                Text(
+                  '${_progress.stalledFor.inSeconds}s',
+                  style: AppTheme.labelSmall
+                      .copyWith(color: Colors.white.withOpacity(0.5)),
+                ),
+              ],
+            ),
+            const SizedBox(height: AppTheme.spacingSm),
+            Text(
+              _progress.stallAdvice!,
+              style: AppTheme.bodySmall.copyWith(color: Colors.white),
+            ),
+            const SizedBox(height: AppTheme.spacingMd),
+            Row(
+              children: [
+                Expanded(
+                  child: OutlinedButton(
+                    onPressed: _navigating
+                        ? null
+                        : () {
+                            _navigating = true;
+                            Navigator.of(context).pop();
+                          },
+                    child: const Text('Cancel scan'),
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ),
       ),
     );
   }

@@ -88,6 +88,7 @@ class AttendanceService {
     required String deviceId,
     Map<String, dynamic>? illumination,
     Map<String, dynamic>? pose,
+    Map<String, dynamic>? captureGates,
   }) async {
     final res = await _functions.httpsCallable('submitAttendance').call({
       'session_id': sessionId,
@@ -106,6 +107,13 @@ class AttendanceService {
       // Pose the probe was captured at — out-of-plane tilt is the largest
       // uncorrected nuisance factor. See issue.md.
       'pose': pose,
+      // How many frames each capture gate rejected before this probe was
+      // assembled. Two scans that produce equally valid vectors can differ by
+      // an order of magnitude in how much work they took, and that difference
+      // is the whole content of "it doesn't detect clearly on my phone" — a
+      // complaint that was previously impossible to answer from the record.
+      // Diagnostic only; the server stores it and nothing reads it to decide.
+      'capture_gates': captureGates,
     });
     return AttendanceDecision.fromMap((res.data as Map).cast<String, dynamic>());
   }

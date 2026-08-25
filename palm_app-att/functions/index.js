@@ -212,6 +212,47 @@ function illuminationFields(probeIll, enrollIll) {
  *
  * Diagnostic only — nothing here influences the verdict.
  */
+/**
+ * Flatten the client's capture-gate tally into scalar columns.
+ *
+ * WHY THIS IS RECORDED. Everything else on an attendance record describes the
+ * probe that was successfully built. Nothing described how much WORK it took,
+ * and that omission is the whole of an entire class of field report: "I can't
+ * mark attendance, it doesn't detect clearly on my phone." Two students whose
+ * records are otherwise identical may have had one clean scan and one that
+ * refused four hundred frames before yielding, and the difference lived only
+ * in a debugPrint that release builds strip.
+ *
+ * `capture_frames_analysed` over `capture_frames_accepted` is the yield, and
+ * `capture_dominant_blocker` names the gate that ate the rest. A cluster of
+ * records from one device model sharing a blocker is a device bug; the same
+ * blocker across many devices in one room is the room.
+ *
+ * Diagnostic only — nothing here influences the verdict.
+ */
+function captureGateFields(gates) {
+  const num = (v) => (typeof v === "number" && isFinite(v) ? v : null);
+  const analysed = num(gates?.frames_analysed);
+  const accepted = num(gates?.accepted);
+  const blocker =
+    typeof gates?.dominant_blocker === "string" ? gates.dominant_blocker : null;
+  return {
+    capture_frames_analysed: analysed,
+    capture_frames_accepted: accepted,
+    capture_accept_rate:
+      analysed !== null && accepted !== null && analysed > 0
+        ? accepted / analysed
+        : null,
+    capture_dominant_blocker: blocker,
+    // The full per-gate histogram, stored as-is. Client-supplied and never
+    // read by the verdict path, so its shape is not load-bearing.
+    capture_gate_exits:
+      gates && typeof gates.exits === "object" && gates.exits !== null
+        ? gates.exits
+        : null,
+  };
+}
+
 function poseFields(probePose, enrollPose) {
   const num = (v) => (typeof v === "number" && isFinite(v) ? v : null);
   const d = (a, b) => (a !== null && b !== null ? a - b : null);
@@ -363,6 +404,7 @@ export const submitAttendance = onCall(async (request) => {
     client_timestamp = null,
     illumination = null,
     pose = null,
+    capture_gates = null,
   } = p;
   // Packed (int8+scale embedding, raw-byte BSSID+RSSI wifi scan) if the client
   // sent it, else the legacy plain-JSON shape — see wire_codec.js. Either way
@@ -466,6 +508,7 @@ export const submitAttendance = onCall(async (request) => {
         is_mock_location: !!is_mock_location,
         ...illuminationFields(illumination, evEnrollIll),
         ...poseFields(pose, evEnrollPose),
+        ...captureGateFields(capture_gates),
         period_no: evPeriodNo,
         date: evDate,
         resolved_venue_id: evResolvedVenue,
@@ -908,6 +951,7 @@ export const submitAttendance = onCall(async (request) => {
       is_mock_location: !!is_mock_location,
       ...illuminationFields(illumination, evEnrollIll),
       ...poseFields(pose, evEnrollPose),
+      ...captureGateFields(capture_gates),
       period_no: evPeriodNo,
       date: evDate,
       resolved_venue_id: evResolvedVenue,

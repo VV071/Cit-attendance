@@ -3,6 +3,8 @@ import 'dart:typed_data';
 
 import 'package:camera/camera.dart';
 
+import 'luma_view.dart';
+
 /// On-device liveness detection for anti-spoofing (three-layer approach).
 ///
 /// Prevents enrollment from printed photos, phone/tablet screens, and static
@@ -91,16 +93,20 @@ class LivenessDetector {
   /// Compute mean absolute pixel difference between current and previous frame
   /// in the central 50% of the luminance plane. Real hands have natural
   /// micro-tremor; photos held still produce near-zero motion.
+  ///
+  /// [previousLuma] must be a PACKED `width * height` snapshot as produced by
+  /// [copyLuma] — never a raw camera plane, which on most devices is padded
+  /// out to an aligned row stride and cannot be indexed as `y * width + x`.
   LivenessReport evaluateMotion(CameraImage current, List<int>? previousLuma) {
     if (previousLuma == null) {
       // First frame — skip motion check, can't compare yet.
       return LivenessReport.ok;
     }
 
-    final currentLuma = _lumaPlane(current);
-    final w = current.width, h = current.height;
+    final luma = LumaView.of(current);
+    final w = luma.width, h = luma.height;
 
-    if (currentLuma.length < w * h || previousLuma.length < w * h) {
+    if (!luma.isValid || previousLuma.length < w * h) {
       return LivenessReport.ok; // can't evaluate, pass through
     }
 
@@ -113,9 +119,9 @@ class LivenessDetector {
 
     // Subsample every 4th pixel for speed.
     for (var y = cy0; y < cy1; y += 4) {
+      final prevRow = y * w;
       for (var x = cx0; x < cx1; x += 4) {
-        final idx = y * w + x;
-        totalDiff += (currentLuma[idx] - previousLuma[idx]).abs();
+        totalDiff += (luma.at(x, y) - previousLuma[prevRow + x]).abs();
         count++;
       }
     }
@@ -158,15 +164,14 @@ class LivenessDetector {
   /// - **Texture flatness**: Printed photos have unnaturally uniform texture
   ///   compared to real skin with pores, lines, and natural variation.
   LivenessReport evaluateTexture(CameraImage frame) {
-    final luma = _lumaPlane(frame);
-    final w = frame.width, h = frame.height;
+    final luma = LumaView.of(frame);
 
-    if (luma.length < w * h) {
+    if (!luma.isValid) {
       return LivenessReport.ok; // can't evaluate
     }
 
     // --- Texture variance (fine-grained Laplacian in center region) ---
-    final textureVar = _textureVariance(luma, w, h);
+    final textureVar = _textureVariance(luma);
     if (textureVar < minTextureVariance) {
       return LivenessReport(
         passed: false,
@@ -177,7 +182,7 @@ class LivenessDetector {
     }
 
     // --- Moiré detection (periodic high-frequency energy) ---
-    final moireScore = _moireScore(luma, w, h);
+    final moireScore = _moireScore(luma);
     if (moireScore > maxMoireScore) {
       return LivenessReport(
         passed: false,
@@ -200,7 +205,8 @@ class LivenessDetector {
   /// Fine-grained texture variance using a small 3×3 Laplacian kernel on the
   /// central region. Real skin has rich micro-texture (pores, lines); prints
   /// are smooth and flat.
-  double _textureVariance(List<int> luma, int w, int h) {
+  double _textureVariance(LumaView luma) {
+    final w = luma.width, h = luma.height;
     final cx0 = (w * 0.3).floor(), cx1 = (w * 0.7).floor();
     final cy0 = (h * 0.3).floor(), cy1 = (h * 0.7).floor();
 
@@ -210,12 +216,12 @@ class LivenessDetector {
     const step = 3;
     for (var y = cy0 + step; y < cy1 - step; y += step) {
       for (var x = cx0 + step; x < cx1 - step; x += step) {
-        final c = luma[y * w + x];
+        final c = luma.at(x, y);
         // 3×3 Laplacian (sum of 4-connected neighbors minus 4× center)
-        final lap = luma[(y - 1) * w + x] +
-            luma[(y + 1) * w + x] +
-            luma[y * w + (x - 1)] +
-            luma[y * w + (x + 1)] -
+        final lap = luma.at(x, y - 1) +
+            luma.at(x, y + 1) +
+            luma.at(x - 1, y) +
+            luma.at(x + 1, y) -
             4 * c;
         sum += lap;
         sumSq += lap * lap;
@@ -232,7 +238,8 @@ class LivenessDetector {
   /// that creates regular high-frequency patterns when photographed. We compare
   /// energy at fine vs coarse Laplacian scales — screens have abnormally high
   /// fine-scale energy relative to coarse.
-  double _moireScore(List<int> luma, int w, int h) {
+  double _moireScore(LumaView luma) {
+    final w = luma.width, h = luma.height;
     final cx0 = (w * 0.3).floor(), cx1 = (w * 0.7).floor();
     final cy0 = (h * 0.3).floor(), cy1 = (h * 0.7).floor();
 
@@ -242,11 +249,11 @@ class LivenessDetector {
     // Fine-scale: step 2 (captures screen pixel grid).
     for (var y = cy0 + 2; y < cy1 - 2; y += 4) {
       for (var x = cx0 + 2; x < cx1 - 2; x += 4) {
-        final c = luma[y * w + x];
-        final lap = luma[(y - 1) * w + x] +
-            luma[(y + 1) * w + x] +
-            luma[y * w + (x - 1)] +
-            luma[y * w + (x + 1)] -
+        final c = luma.at(x, y);
+        final lap = luma.at(x, y - 1) +
+            luma.at(x, y + 1) +
+            luma.at(x - 1, y) +
+            luma.at(x + 1, y) -
             4 * c;
         fineEnergy += lap.abs();
         fineN++;
@@ -256,11 +263,11 @@ class LivenessDetector {
     // Coarse-scale: step 8 (natural skin texture).
     for (var y = cy0 + 8; y < cy1 - 8; y += 8) {
       for (var x = cx0 + 8; x < cx1 - 8; x += 8) {
-        final c = luma[y * w + x];
-        final lap = luma[(y - 4) * w + x] +
-            luma[(y + 4) * w + x] +
-            luma[y * w + (x - 4)] +
-            luma[y * w + (x + 4)] -
+        final c = luma.at(x, y);
+        final lap = luma.at(x, y - 4) +
+            luma.at(x, y + 4) +
+            luma.at(x - 4, y) +
+            luma.at(x + 4, y) -
             4 * c;
         coarseEnergy += lap.abs();
         coarseN++;
@@ -319,15 +326,15 @@ class LivenessDetector {
 
   // ─── Helpers ────────────────────────────────────────────────────────────────
 
-  /// Extract luminance plane from a camera frame.
-  List<int> _lumaPlane(CameraImage frame) {
-    return frame.planes.first.bytes;
-  }
-
   /// Store a copy of the luminance plane for the next frame comparison.
-  List<int> copyLuma(CameraImage frame) {
-    return List<int>.from(frame.planes.first.bytes);
-  }
+  ///
+  /// PACKED to `width * height` with the row padding stripped out, so the next
+  /// frame can index it as `y * width + x` regardless of what stride the
+  /// platform hands back. This used to copy the raw plane verbatim — on a
+  /// device with padded rows the motion check then compared each pixel against
+  /// one progressively further away in the previous frame, reading a sheared
+  /// image's own offset as hand movement.
+  Uint8List copyLuma(CameraImage frame) => LumaView.of(frame).toPacked();
 
   /// Cosine similarity between two float vectors.
   double _cosine(List<double> a, List<double> b) {

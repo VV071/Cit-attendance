@@ -2,6 +2,8 @@ import 'dart:math' as math;
 
 import 'package:camera/camera.dart';
 
+import 'luma_view.dart';
+
 /// Real-time capture quality gates (README §5).
 ///
 /// We only accept a frame for embedding when the palm is present, centered, in
@@ -83,12 +85,12 @@ class QualityGate {
   //
   // Driving exposure compensation toward a target mean luma was worse still: it
   // deadlocked capture completely. The control signal available here is
-  // [_mean] over the WHOLE FRAME, and a palm held close against a dark
-  // background has a low frame mean even when the palm itself is correctly lit.
-  // Chasing that mean saturates the palm long before the mean arrives, at which
-  // point [maxBlowoutFraction] rejects the frame as "too bright" — while the
-  // mean, still short of target, tells the controller to push harder. The gate
-  // and the controller fight each other and nothing is ever capturable.
+  // the frame-wide mean, and a palm held close against a dark background has a
+  // low frame mean even when the palm itself is correctly lit. Chasing that
+  // mean saturates the palm long before the mean arrives, at which point
+  // [maxBlowoutFraction] rejects the frame as "too bright" — while the mean,
+  // still short of target, tells the controller to push harder. The gate and
+  // the controller fight each other and nothing is ever capturable.
   //
   // Fixing that properly needs a control signal measured over the PALM REGION
   // rather than the frame, which is not available at this point in the pipeline
@@ -102,31 +104,52 @@ class QualityGate {
   // lighting conditions, not another loop in this file.
 
   /// Evaluate a live YUV/BGRA frame using its luminance.
+  ///
+  /// Every pixel read goes through [LumaView], which honours the plane's row
+  /// stride. This gate used to index the plane as `y * width + x`; on a device
+  /// whose HAL pads rows (720-wide frames are commonly delivered at stride 768)
+  /// that sheared the image, polluted the brightness mean with padding bytes,
+  /// and made this gate reject perfectly good frames — on that phone only. See
+  /// the class doc on [LumaView].
   QualityReport evaluate(CameraImage frame) {
-    final luma = _lumaPlane(frame);
-    final w = frame.width, h = frame.height;
+    final luma = LumaView.of(frame);
 
-    final brightness = _mean(luma);
+    // A buffer that cannot hold the image it claims to be is a platform fault,
+    // not a bad palm. Pass it through rather than telling the student their
+    // hand is wrong — hand detection downstream is still a real gate, so
+    // nothing unverified reaches the model.
+    if (!luma.isValid) {
+      return const QualityReport(
+        passed: true,
+        issue: QualityIssue.ok,
+        brightness: 0,
+        sharpness: 0,
+        centerScore: 0,
+        hint: 'Hold still…',
+      );
+    }
+
+    final brightness = luma.mean();
     if (brightness < minBrightness) {
       return _fail(QualityIssue.tooDark, brightness, 0, 0, 0, 'Too dark — find better light');
     }
 
     // Localized overexposure check: small saturated patches (glare/specular
     // highlight) are what actually hurt the model, not overall brightness.
-    final blowout = _blowoutFraction(luma);
+    final blowout = luma.blowoutFraction(saturationLevel);
     if (blowout > maxBlowoutFraction) {
       return _fail(QualityIssue.tooBright, brightness, blowout, 0, 0,
           'Too bright — step out of direct light');
     }
 
-    final sharpness = _sharpness(luma, w, h);
+    final sharpness = _sharpness(luma);
     if (sharpness < minSharpness) {
       return _fail(
           QualityIssue.blurry, brightness, blowout, sharpness, 0, 'Hold still — image is blurry');
     }
 
     // Center energy vs edge energy as a crude "is the palm centered" proxy.
-    final centerScore = _centerScore(luma, w, h);
+    final centerScore = _centerScore(luma, brightness);
     if (centerScore < minCenterScore) {
       return _fail(QualityIssue.offCenter, brightness, blowout, sharpness, centerScore,
           'Center your palm in the ring');
@@ -154,50 +177,19 @@ class QualityGate {
           centerScore: c,
           hint: hint);
 
-  List<int> _lumaPlane(CameraImage frame) {
-    // Plane 0 is luminance for YUV420; for BGRA we approximate with the green
-    // channel stride — good enough for gates. YUV is the Android default.
-    return frame.planes.first.bytes;
-  }
-
-  double _mean(List<int> data) {
-    var sum = 0;
-    // Sample every 4th byte for speed; luma plane is large.
-    var count = 0;
-    for (var i = 0; i < data.length; i += 4) {
-      sum += data[i];
-      count++;
-    }
-    return count == 0 ? 0 : sum / count;
-  }
-
-  /// Fraction of sampled pixels at or above [saturationLevel] — i.e. small
-  /// blown-out patches (specular highlight/glare) rather than overall
-  /// brightness. This is what actually predicts model degradation, since a
-  /// uniformly bright-but-unsaturated frame is fine.
-  double _blowoutFraction(List<int> data) {
-    var saturated = 0;
-    var count = 0;
-    for (var i = 0; i < data.length; i += 4) {
-      if (data[i] >= saturationLevel) saturated++;
-      count++;
-    }
-    return count == 0 ? 0 : saturated / count;
-  }
-
   /// Variance-of-Laplacian-style focus measure on a subsampled grid.
-  double _sharpness(List<int> luma, int w, int h) {
-    if (luma.length < w * h) return 0;
+  double _sharpness(LumaView luma) {
+    final w = luma.width, h = luma.height;
     const step = 8;
     var sum = 0.0, sumSq = 0.0, n = 0;
     for (var y = step; y < h - step; y += step) {
       for (var x = step; x < w - step; x += step) {
-        final c = luma[y * w + x];
+        final c = luma.at(x, y);
         final lap = (4 * c) -
-            luma[y * w + (x - step)] -
-            luma[y * w + (x + step)] -
-            luma[(y - step) * w + x] -
-            luma[(y + step) * w + x];
+            luma.at(x - step, y) -
+            luma.at(x + step, y) -
+            luma.at(x, y - step) -
+            luma.at(x, y + step);
         sum += lap;
         sumSq += lap * lap;
         n++;
@@ -210,19 +202,21 @@ class QualityGate {
 
   /// Ratio of mean brightness in the central region vs the whole frame. A palm
   /// filling the center raises this above the surrounding background.
-  double _centerScore(List<int> luma, int w, int h) {
-    if (luma.length < w * h) return 0;
+  ///
+  /// [overall] is the frame mean already computed by [evaluate] — recomputing
+  /// it here scanned the whole plane a second time for no new information.
+  double _centerScore(LumaView luma, double overall) {
+    final w = luma.width, h = luma.height;
     final cx0 = (w * 0.25).floor(), cx1 = (w * 0.75).floor();
     final cy0 = (h * 0.25).floor(), cy1 = (h * 0.75).floor();
     var centerSum = 0.0, centerN = 0;
     for (var y = cy0; y < cy1; y += 4) {
       for (var x = cx0; x < cx1; x += 4) {
-        centerSum += luma[y * w + x];
+        centerSum += luma.at(x, y);
         centerN++;
       }
     }
     final centerMean = centerN == 0 ? 0 : centerSum / centerN;
-    final overall = _mean(luma);
     if (overall == 0) return 0;
     // Normalize into 0..1: palm-in-center typically 1.0–1.4x background.
     final ratio = centerMean / overall;

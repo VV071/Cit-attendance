@@ -189,6 +189,9 @@ class _AttendanceScreenState extends ConsumerState<AttendanceScreen> {
     final probeIllumination =
         (captured['illumination'] as Map?)?.cast<String, dynamic>();
     final probePose = (captured['pose'] as Map?)?.cast<String, dynamic>();
+    // How hard this scan was to obtain — see CaptureController.gateStatsPayload.
+    final captureGates =
+        (captured['gateStats'] as Map?)?.cast<String, dynamic>();
 
     // 5. Submit — the server decides.
     setState(() {
@@ -207,6 +210,7 @@ class _AttendanceScreenState extends ConsumerState<AttendanceScreen> {
             deviceId: deviceId,
             illumination: probeIllumination,
             pose: probePose,
+            captureGates: captureGates,
           );
       if (!mounted) return;
       _decision = decision;

@@ -209,6 +209,23 @@ class CaptureProgress {
   final bool passComplete; // true for the one progress event ending a pass
   final String? error;
 
+  /// How long capture has gone without accepting a frame.
+  ///
+  /// The per-frame [message] already says what is wrong with the CURRENT
+  /// frame, but it changes several times a second and carries no history, so a
+  /// student stuck for a minute sees a flicker of different complaints and no
+  /// indication that anything is actually wrong. This is the signal that
+  /// nothing is getting through.
+  final Duration stalledFor;
+
+  /// Concrete advice for the gate that has rejected the most frames while
+  /// stalled, or null while capture is progressing normally.
+  ///
+  /// Null until [CaptureController.stallAfter] has elapsed — a two-second lull
+  /// while someone positions their hand is not a fault and must not be
+  /// escalated into one.
+  final String? stallAdvice;
+
   const CaptureProgress({
     required this.phase,
     required this.goodFrames,
@@ -221,7 +238,13 @@ class CaptureProgress {
     this.justAcceptedFrame = false,
     this.passComplete = false,
     this.error,
+    this.stalledFor = Duration.zero,
+    this.stallAdvice,
   });
+
+  /// True once capture has been stuck long enough to be worth telling the
+  /// student about.
+  bool get isStalled => stallAdvice != null;
 
   double get ratio => targetFrames == 0 ? 0 : goodFrames / targetFrames;
 
@@ -249,6 +272,13 @@ class CaptureProgress {
         justAcceptedFrame: justAcceptedFrame ?? false,
         passComplete: passComplete ?? false,
         error: error ?? this.error,
+        // Stall state is deliberately NOT carried over. copyWith is used only
+        // by the screen, and only to synthesise transient states the
+        // controller never emits ('Restarting scan…', a camera error). Those
+        // are not the capture pipeline reporting a blockage, and carrying a
+        // stale diagnosis into one would leave the stall panel on screen
+        // advising the student about a gate that is no longer running.
+        // A real emit recomputes both — see CaptureController._withStall.
       );
 }
 
@@ -408,6 +438,55 @@ class CaptureController {
   // kDebugMode check.
   Stopwatch? _sessionClock;
   int _framesSeenThisPass = 0;
+
+  // ── Gate telemetry (release builds too — see [gateStats]) ─────────────────
+  //
+  // The per-frame timing log above is kDebugMode-only, so on a student's real
+  // phone NOTHING recorded which gate was rejecting frames. "It doesn't detect
+  // clearly on my phone" was therefore unanswerable: the app knew exactly why
+  // every frame was refused, said so on screen for ~120ms each, and kept no
+  // count. This tally is cheap (one map increment per frame) and turns that
+  // into an answer.
+  final Map<String, int> _gateExits = {};
+
+  /// The same tally, but only since capture last made progress.
+  ///
+  /// Separate from [_gateExits] because the two answer different questions.
+  /// The cumulative map is the record of how hard the whole scan was, and is
+  /// what gets submitted. This one is what the student is stuck on RIGHT NOW —
+  /// someone who spent twenty seconds in a dark corridor and has since walked
+  /// to a window should not still be told to find better light because that
+  /// gate leads the run total.
+  final Map<String, int> _recentExits = {};
+
+  /// How many frames left the pipeline at each stage, keyed by the same exit
+  /// names the timing log uses ('accepted', 'no_hand', 'quality_gate:tooDark',
+  /// …). Cumulative across the whole run.
+  Map<String, int> get gateStats => Map.unmodifiable(_gateExits);
+
+  /// Total frames the analysis pipeline actually looked at this run.
+  int get framesAnalysed =>
+      _gateExits.values.fold(0, (a, b) => a + b);
+
+  /// When capture last made real progress — run start, an accepted frame, or
+  /// the start of a new pass. What [CaptureProgress.stalledFor] measures from.
+  DateTime? _progressAt;
+
+  /// How long capture must go without accepting a frame before the student is
+  /// told what is blocking it.
+  ///
+  /// 7 seconds. Long enough that positioning a hand, or a pass boundary, never
+  /// trips it; short enough that nobody stands at a classroom door watching a
+  /// ring that will never fill.
+  static const stallAfter = Duration(seconds: 7);
+
+  /// Capture just made real progress: restart the stall clock and forget
+  /// which gates were blocking, so the advice reflects the situation now
+  /// rather than a condition the student has already fixed.
+  void _markProgress() {
+    _progressAt = DateTime.now();
+    _recentExits.clear();
+  }
 
   // Paced acceptance: a stationary, well-lit palm passes every gate on almost
   // every camera tick (~30fps), so without this a whole 8-frame pass lands in
@@ -634,6 +713,8 @@ class CaptureController {
     _sensorOrientation = sensorOrientation;
     _sessionClock = Stopwatch()..start();
     _framesSeenThisPass = 0;
+    _gateExits.clear();
+    _markProgress();
     _emit(CaptureProgress(
       phase: CapturePhase.capturing,
       goodFrames: 0,
@@ -885,6 +966,7 @@ class CaptureController {
       _logFrame(frameClock, stageUs, 'accepted');
       _embeddings.add(emb);
       _lastAcceptedAt = now;
+      _markProgress();
       // Illumination of the frames that actually reached the model (see
       // [CaptureIllumination]). Recorded here, at acceptance, so rejected
       // frames cannot skew what we claim the template was captured under.
@@ -994,6 +1076,10 @@ class CaptureController {
           _frameCount = 0;
           _lastAcceptedAt = null;
           _pausedBetweenPasses = false;
+          // A new pass starts the stall clock over: the between-pass pause and
+          // the student repositioning for the next prompt are progress, not a
+          // stall, and must not be counted toward one.
+          _markProgress();
           _emit(CaptureProgress(
             phase: CapturePhase.capturing,
             goodFrames: 0,
@@ -1099,14 +1185,134 @@ class CaptureController {
   }
 
   void _emit(CaptureProgress p) {
-    if (!_progress.isClosed) _progress.add(p);
+    if (_progress.isClosed) return;
+    _progress.add(_withStall(p));
   }
 
-  /// Debug-only per-frame timing log — see the field docs above [_sessionClock].
+  /// Attach how long capture has been stuck, and what to do about it.
+  CaptureProgress _withStall(CaptureProgress p) {
+    final since = _progressAt;
+    if (since == null || p.phase != CapturePhase.capturing) return p;
+    final stalled = DateTime.now().difference(since);
+    if (stalled < stallAfter) return p;
+    return CaptureProgress(
+      phase: p.phase,
+      goodFrames: p.goodFrames,
+      targetFrames: p.targetFrames,
+      pass: p.pass,
+      totalPasses: p.totalPasses,
+      lastQuality: p.lastQuality,
+      lastLiveness: p.lastLiveness,
+      message: p.message,
+      justAcceptedFrame: p.justAcceptedFrame,
+      passComplete: p.passComplete,
+      error: p.error,
+      stalledFor: stalled,
+      stallAdvice: _adviceFor(dominantBlocker),
+    );
+  }
+
+  /// The gate blocking capture RIGHT NOW — the one rejecting the most frames
+  /// since progress was last made. Null if none has.
+  ///
+  /// This is what the student is told about; see [_recentExits] for why it is
+  /// not the run total.
+  String? get dominantBlocker => _dominantOf(_recentExits);
+
+  /// The gate that rejected the most frames across the whole run.
+  String? get dominantBlockerOverall => _dominantOf(_gateExits);
+
+  /// 'paced_out' is excluded: it means every gate PASSED and the frame was
+  /// only held back to space acceptances out, so it is evidence of success,
+  /// not of a blockage.
+  static String? _dominantOf(Map<String, int> exits) {
+    String? worst;
+    var worstN = 0;
+    for (final e in exits.entries) {
+      if (e.key == 'accepted' || e.key == 'paced_out') continue;
+      if (e.value > worstN) {
+        worst = e.key;
+        worstN = e.value;
+      }
+    }
+    return worst;
+  }
+
+  /// Turn an exit name into something a student can act on.
+  ///
+  /// The live [CaptureProgress.message] is a per-frame reaction; this is the
+  /// standing diagnosis of a capture that is not going anywhere, so it names
+  /// the actual remedy rather than restating the symptom.
+  static String? _adviceFor(String? exit) {
+    if (exit == null) return null;
+    return switch (exit.split(':').first) {
+      'quality_gate' => switch (exit.split(':').last) {
+          'tooDark' =>
+            'The camera is not getting enough light. Move next to a window or '
+                'under a ceiling light — do not use a torch, it makes matching '
+                'worse.',
+          'tooBright' =>
+            'There is glare on your palm. Turn away from the window or step out '
+                'of direct sunlight.',
+          'blurry' =>
+            'The camera cannot focus. Hold the phone about 25–30 cm from your '
+                'palm and keep both hands still for a moment.',
+          'offCenter' =>
+            'Your palm is not filling the ring. Move your hand until it sits '
+                'inside the circle on screen.',
+          _ => 'Move to somewhere more evenly lit and try again.',
+        },
+      'no_hand' =>
+        'No hand is being found in the frame. Hold your phone upright in '
+            'portrait, keep your whole palm inside the ring, and make sure the '
+            'background behind your hand is plain.',
+      'not_open_palm' =>
+        'Open your hand fully and spread your fingers — a cupped or partly '
+            'closed hand is not recognised as a palm.',
+      'palm_not_fully_visible' =>
+        'Part of your palm is outside the frame. Move your hand further from '
+            'the camera until the whole palm, wrist to fingertips, is inside '
+            'the ring.',
+      'liveness_motion' =>
+        'Hold the phone steady — resting your elbow on a desk helps. Too much '
+            'movement and a completely frozen image are both rejected.',
+      'liveness_texture' =>
+        'The camera is seeing a flat or patterned surface rather than skin. '
+            'Scan your real palm, not a photo or a screen, and clean the '
+            'camera lens.',
+      'liveness_embedding' =>
+        'Keep your palm in one position while the ring fills, instead of '
+            'moving it between frames.',
+      'light_hint' || 'pose_hint' => null, // deliberate prompts, not faults
+      _ => null,
+    };
+  }
+
+  /// The gate tally as a submission payload, so a field failure arrives with
+  /// evidence attached instead of a description.
+  ///
+  /// Diagnostic only — the server stores it beside palm_score and nothing here
+  /// influences the verdict.
+  Map<String, dynamic> gateStatsPayload() => {
+        'frames_analysed': framesAnalysed,
+        'accepted': _gateExits['accepted'] ?? 0,
+        'dominant_blocker': dominantBlockerOverall,
+        'exits': Map<String, int>.from(_gateExits),
+      };
+
+  /// Per-frame exit accounting, plus the debug-only timing log — see the field
+  /// docs above [_sessionClock] and [_gateExits].
+  ///
   /// [exit] names which stage the frame left the pipeline at (a gate name, or
   /// 'accepted'); [stageUs] holds whichever of quality_gate_us / hand_detect_us
   /// / preprocess_us / inference_us actually ran before that exit.
   void _logFrame(Stopwatch frameClock, Map<String, int> stageUs, String exit) {
+    // Counted in EVERY build. The debug print below is the diagnostic for a
+    // developer with a cable attached; this is the one for a student who just
+    // says it does not work.
+    _gateExits.update(exit, (n) => n + 1, ifAbsent: () => 1);
+    _recentExits.update(exit, (n) => n + 1, ifAbsent: () => 1);
+
     if (!kDebugMode) return;
     final parts = stageUs.entries
         .map((e) => '${e.key}=${(e.value / 1000).toStringAsFixed(1)}ms')
