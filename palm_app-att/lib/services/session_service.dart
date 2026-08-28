@@ -37,12 +37,50 @@ class SessionService {
       'opened_at': FieldValue.serverTimestamp(),
       'closes_at': closesAt,
       'status': 'open',
+      // THE FIELD THIS PATH WAS MISSING.
+      //
+      // `sessionsOn` — which both the advisor home and the period screen use
+      // to work out which periods are already spent — queries
+      // `where('date', isEqualTo: ...)`. A document with no `date` field
+      // cannot match ANY equality on it, so every session opened through this
+      // legacy path was invisible to that query. The screens then showed the
+      // period as free, the advisor opened it, and the server refused with
+      // `period_already_completed` — an app that contradicted itself.
+      //
+      // Campus-local, matching the server's own `campusNow().date`, so a
+      // session opened at 01:00 IST from a phone set to UTC still files under
+      // the right campus day.
+      'date': CampusClock.today(),
       if (rotatingCode != null) 'rotating_code': rotatingCode,
     });
-    final snap = await ref.get();
+    // Read back from the SERVER so `opened_at` is the resolved timestamp
+    // rather than the null a still-pending FieldValue reads back as from the
+    // local cache — which parses to epoch 0 and makes a brand new session look
+    // like it opened in 1970.
+    //
+    // Falls back to the cached read rather than failing the whole open: by
+    // this point `set()` has already been acknowledged by the backend, so the
+    // session genuinely exists and refusing to return it would be worse than
+    // returning one with an approximate `opened_at`.
+    DocumentSnapshot<Map<String, dynamic>> snap;
+    try {
+      snap = await ref.get(const GetOptions(source: Source.server));
+    } catch (_) {
+      snap = await ref.get();
+    }
     return AttendanceSession.fromFirestore(snap.data()!, ref.id);
   }
 
+  /// Close a window early.
+  ///
+  /// Writes `status` and NOTHING ELSE, deliberately. firestore.rules permits
+  /// exactly one changed key on this collection
+  /// (`affectedKeys().hasOnly(['status'])`) so that a client can end a window
+  /// but never extend one, move it to another room, or reassign it. Adding a
+  /// `closed_at` audit stamp here — however harmless it looks — is rejected by
+  /// that rule as permission-denied, which would leave advisors unable to
+  /// close a session at all. If a close timestamp is ever wanted, it has to be
+  /// written by a Cloud Function, not from here.
   Future<void> closeSession(String sessionId) async {
     await _sessions.doc(sessionId).update({'status': 'closed'});
   }
@@ -59,6 +97,8 @@ class SessionService {
   /// Expired ones are closed here, lazily, as they are found. That keeps the
   /// data honest without needing a scheduled job, and it is safe to race: two
   /// clients writing status="closed" is idempotent.
+  ///
+  /// INDEX: `attendance_sessions (advisor_id ASC, status ASC)`.
   Future<AttendanceSession?> myOpenSession(String advisorId) async {
     final snap = await _sessions
         .where('advisor_id', isEqualTo: advisorId)
@@ -84,6 +124,12 @@ class SessionService {
 
   /// Every session already created for a section on a date, whatever its
   /// status.
+  ///
+  /// INDEX: `attendance_sessions (section ASC, date ASC)` — declared in
+  /// firestore.indexes.json. Without it this throws FAILED_PRECONDITION and
+  /// both callers fall back to an empty set, which reads on screen as "every
+  /// period is still free" and sends the advisor into a
+  /// `period_already_completed` refusal.
   ///
   /// A period gets ONE attendance window per day: once its window has run, the
   /// server refuses to open it again (`period_already_completed`). The period

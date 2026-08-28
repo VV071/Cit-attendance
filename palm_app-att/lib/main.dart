@@ -18,6 +18,7 @@ import 'screens/home_screen.dart';
 import 'screens/manage_advisors_screen.dart';
 import 'screens/sign_in_screen.dart';
 import 'screens/splash_screen.dart';
+import 'screens/student_profile_screen.dart';
 import 'screens/verify_email_screen.dart';
 import 'screens/wifi_fingerprint_screen.dart';
 
@@ -51,6 +52,7 @@ class PalmPayApp extends StatelessWidget {
     '/capture': (_) => const CaptureScreen(),
     '/success': (_) => const EnrollmentSuccessScreen(),
     '/attendance': (_) => const AttendanceScreen(),
+    '/profile': (_) => const StudentProfileScreen(),
     '/advisor': (_) => const AdvisorHomeScreen(),
     // YEAR 3 ONLY — palm-verified period opening (build brief §5).
     '/open-period': (_) => const OpenPeriodScreen(),

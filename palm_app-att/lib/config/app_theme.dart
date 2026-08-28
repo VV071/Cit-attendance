@@ -30,6 +30,15 @@ class AppTheme {
   static const Color textSecondary = Color(0xB3FFFFFF); // 70% white
   static const Color textHint = Color(0x80FFFFFF); // 50% white
 
+  /// Neutral hairline for a card or row that is NOT calling for attention.
+  ///
+  /// The status rows on the period list and the home strip all border
+  /// themselves in an accent when something is live and in this when it is
+  /// not, so "nothing to do here" reads as quiet rather than as a second
+  /// competing highlight. 12% white sits just above the surface without
+  /// becoming a line the eye tracks.
+  static const Color border = Color(0x1FFFFFFF);
+
   // ─── Gradients ─────────────────────────────────────────────────────────────
 
   static const LinearGradient accentGradient = LinearGradient(
@@ -162,6 +171,31 @@ class AppTheme {
         fontWeight: FontWeight.w500,
         color: textHint,
         letterSpacing: 0.5,
+      );
+
+  // ─── Data styles ──────────────────────────────────────────────────────────
+  //
+  // For values that CHANGE IN PLACE while you are looking at them: a countdown
+  // ticking every second, a period's time range, an attendance percentage.
+  //
+  // The distinction from the body styles is tabular figures. Outfit's default
+  // proportional digits are different widths, so a counter running 4:59 -> 4:58
+  // reflows a pixel or two on every tick and the row appears to twitch. These
+  // pin every digit to the same advance width, which is what makes a live
+  // number sit still.
+
+  static TextStyle get dataMedium => GoogleFonts.outfit(
+        fontSize: 18,
+        fontWeight: FontWeight.w600,
+        color: textPrimary,
+        fontFeatures: const [FontFeature.tabularFigures()],
+      );
+
+  static TextStyle get dataSmall => GoogleFonts.outfit(
+        fontSize: 13,
+        fontWeight: FontWeight.w500,
+        color: textSecondary,
+        fontFeatures: const [FontFeature.tabularFigures()],
       );
 
   // ─── ThemeData ─────────────────────────────────────────────────────────────

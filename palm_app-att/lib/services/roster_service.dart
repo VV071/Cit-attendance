@@ -87,6 +87,17 @@ class RosterEntry {
   final bool accountExists;
   final bool emailVerified;
 
+  /// Device binding (§7) — whether this student has a registered handset, and
+  /// the last 4 characters of its id.
+  ///
+  /// Shown to the advisor so a student who has changed phones can be released.
+  /// Enforcing one-device-per-student without giving the advisor this view
+  /// would mean the only person who can fix a lockout cannot see that one has
+  /// happened.
+  final bool deviceBound;
+  final String? deviceBoundHint;
+  final DateTime? deviceBoundAt;
+
   const RosterEntry({
     required this.studentId,
     this.email,
@@ -94,6 +105,9 @@ class RosterEntry {
     required this.enrolled,
     required this.accountExists,
     required this.emailVerified,
+    this.deviceBound = false,
+    this.deviceBoundHint,
+    this.deviceBoundAt,
   });
 
   factory RosterEntry.fromMap(Map<String, dynamic> m) => RosterEntry(
@@ -103,6 +117,10 @@ class RosterEntry {
         enrolled: m['enrolled'] as bool? ?? false,
         accountExists: m['account_exists'] as bool? ?? false,
         emailVerified: m['email_verified'] as bool? ?? false,
+        deviceBound: m['device_bound'] as bool? ?? false,
+        deviceBoundHint: m['device_bound_hint'] as String?,
+        deviceBoundAt:
+            DateTime.tryParse((m['device_bound_at'] ?? '').toString()),
       );
 
   /// Roster status for the advisor's list.

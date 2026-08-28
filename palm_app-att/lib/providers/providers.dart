@@ -5,10 +5,12 @@ import '../config/deploy_config.dart';
 import '../models/student_profile.dart';
 import '../services/advisor_service.dart';
 import '../services/attendance_service.dart';
+import '../services/attendance_summary_service.dart';
 import '../services/auth_service.dart';
 import '../services/capture_controller.dart';
 import '../services/classroom_service.dart';
 import '../services/timetable_service.dart';
+import '../services/device_binding_service.dart';
 import '../services/device_service.dart';
 import '../services/liveness_detector.dart';
 import '../services/hand_detector.dart';
@@ -135,6 +137,10 @@ final studentProfileProvider = FutureProvider<StudentProfile?>((ref) async {
 // ─── Presence services ───────────────────────────────────────────────────────
 
 final deviceServiceProvider = Provider<DeviceService>((ref) => DeviceService());
+
+/// One registered device per student (§7) — see [DeviceBindingService].
+final deviceBindingServiceProvider =
+    Provider<DeviceBindingService>((ref) => DeviceBindingService());
 final wifiScanServiceProvider = Provider<WifiScanService>((ref) => WifiScanService());
 final locationServiceProvider = Provider<LocationService>((ref) => LocationService());
 
@@ -151,6 +157,29 @@ final timetableServiceProvider =
     Provider<TimetableService>((ref) => TimetableService());
 final rosterServiceProvider = Provider<RosterService>((ref) => RosterService());
 final advisorServiceProvider = Provider<AdvisorService>((ref) => AdvisorService());
+
+/// The student's own attendance picture — percentage, and today period by
+/// period. Built entirely from data students may already read; see
+/// [AttendanceSummaryService].
+final attendanceSummaryServiceProvider =
+    Provider<AttendanceSummaryService>((ref) => AttendanceSummaryService());
+
+/// Autoc-disposing so it refetches when the profile screen is reopened rather
+/// than showing yesterday's day plan; invalidate it after marking attendance
+/// to reflect a new record immediately.
+final attendanceSummaryProvider =
+    FutureProvider.autoDispose<AttendanceSummary>((ref) async {
+  final profile = await ref.watch(studentProfileProvider.future);
+  final section = profile?.section;
+  if (profile == null || section == null || section.isEmpty) {
+    return AttendanceSummary.empty;
+  }
+  return ref.read(attendanceSummaryServiceProvider).forStudent(
+        studentId: profile.studentId,
+        section: section,
+        enrolledAt: profile.createdAt,
+      );
+});
 
 // ─── Parity Test ─────────────────────────────────────────────────────────────
 

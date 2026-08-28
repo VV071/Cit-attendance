@@ -84,6 +84,13 @@ class HomeScreen extends ConsumerWidget {
                       ),
                     ),
                     IconButton(
+                      onPressed: () =>
+                          Navigator.of(context).pushNamed('/profile'),
+                      icon: const Icon(Icons.account_circle_outlined,
+                          color: AppTheme.textSecondary),
+                      tooltip: 'My profile',
+                    ),
+                    IconButton(
                       onPressed: () async {
                         await ref.read(authServiceProvider).signOut();
                         if (context.mounted) {
@@ -96,7 +103,15 @@ class HomeScreen extends ConsumerWidget {
                   ],
                 ).animate().fadeIn(duration: 400.ms),
 
-                const SizedBox(height: AppTheme.spacingLg),
+                const SizedBox(height: AppTheme.spacingMd),
+
+                // Attendance standing + what is open right now. Tapping opens
+                // the full profile. Put here because "where do I stand" and
+                // "can I mark right now" are the two questions this screen is
+                // opened to answer, and neither had an answer on it before.
+                const _AttendanceStrip(),
+
+                const SizedBox(height: AppTheme.spacingMd),
 
                 // Parity self-test warning
                 parityAsync.maybeWhen(
@@ -335,4 +350,111 @@ class HomeScreen extends ConsumerWidget {
           ],
         ),
       );
+}
+
+/// Attendance standing, and whether a window is open right now.
+///
+/// A `ConsumerWidget` of its own rather than inline in [HomeScreen] so that
+/// watching [attendanceSummaryProvider] rebuilds only this strip. Folded into
+/// the parent it would rebuild the whole home screen — enrolment card, parity
+/// banner and all — every time the summary refreshed.
+class _AttendanceStrip extends ConsumerWidget {
+  const _AttendanceStrip();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final async = ref.watch(attendanceSummaryProvider);
+
+    return async.when(
+      loading: () => Container(
+        height: 62,
+        decoration: BoxDecoration(
+          color: AppTheme.surfaceDark,
+          borderRadius: BorderRadius.circular(AppTheme.radiusLg),
+          border: Border.all(color: AppTheme.border),
+        ),
+      ),
+      // Silent on failure. This is a secondary readout on the home screen, and
+      // the student's actual task — enrol, or mark attendance — is unaffected
+      // by not being able to compute a percentage. The profile screen reports
+      // the error properly, where looking at it IS the task.
+      error: (_, __) => const SizedBox.shrink(),
+      data: (s) {
+        final open = s.openNow;
+        final pct = s.percentage;
+        return Material(
+          color: Colors.transparent,
+          child: InkWell(
+            onTap: () => Navigator.of(context).pushNamed('/profile'),
+            borderRadius: BorderRadius.circular(AppTheme.radiusLg),
+            child: Container(
+              padding: const EdgeInsets.all(AppTheme.spacingMd),
+              decoration: BoxDecoration(
+                color: AppTheme.surfaceDark,
+                borderRadius: BorderRadius.circular(AppTheme.radiusLg),
+                border: Border.all(
+                  color: open != null
+                      ? AppTheme.accentCyan.withOpacity(0.55)
+                      : AppTheme.border,
+                ),
+              ),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          pct == null
+                              ? 'Attendance'
+                              : '${pct.toStringAsFixed(1)}%',
+                          style: AppTheme.dataMedium,
+                        ),
+                        const SizedBox(height: 2),
+                        Text(
+                          pct == null
+                              ? 'Not taken for your section yet'
+                              : '${s.presentCount} of ${s.sessionsHeld} periods held',
+                          style: AppTheme.bodySmall,
+                        ),
+                      ],
+                    ),
+                  ),
+                  if (open != null)
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 10, vertical: 5),
+                      decoration: BoxDecoration(
+                        color: AppTheme.accentCyan.withOpacity(0.12),
+                        borderRadius:
+                            BorderRadius.circular(AppTheme.radiusSm),
+                        border: Border.all(
+                            color: AppTheme.accentCyan.withOpacity(0.35)),
+                      ),
+                      // The SUBJECT, where the timetable gives one — "Period 4
+                      // open" is only actionable to a student who is carrying
+                      // a timetable. `label` falls back to the period number
+                      // when no subject resolved.
+                      child: Text(
+                        '${open.label} open',
+                        style: AppTheme.labelSmall
+                            .copyWith(color: AppTheme.accentCyan),
+                      ),
+                    )
+                  else if (s.todayComplete)
+                    Text('Today complete', style: AppTheme.labelSmall)
+                  else if (s.pendingToday > 0)
+                    Text('${s.pendingToday} periods left today',
+                        style: AppTheme.labelSmall),
+                  const SizedBox(width: AppTheme.spacingSm),
+                  const Icon(Icons.chevron_right,
+                      color: AppTheme.textHint, size: 20),
+                ],
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
 }

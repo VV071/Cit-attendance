@@ -47,7 +47,9 @@ class AttendanceRecord {
         'hand_side_mismatch' =>
           'Wrong hand — you enrolled the other palm.',
         'device_not_bound' =>
-          'This device is not the one registered to your account.',
+          'This phone is not the one registered to your account. Attendance '
+              'can only be marked from your registered device — if you have '
+              'changed phones, ask your advisor to release the old one.',
         'duplicate' => 'You have already been marked for this session.',
         'gps_out_of_campus' => "You don't appear to be on campus.",
         'model_version_mismatch' =>

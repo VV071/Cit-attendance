@@ -4,8 +4,10 @@
 > `["CSE-F"]`), model `palm_256_l2_fp32_v4`, threshold `0.70`. The palm layer
 > is **not** a standalone gate (~14% false accepts); it is one layer alongside
 > Wi-Fi fingerprint + session window, with advisor manual marking as the
-> backstop. Device binding is logged but **not enforced**. Don't present this
-> as production-grade security.
+> backstop. Device binding IS now enforced — one registered handset per
+> student, bound on first use, released only by staff — so a web client MUST
+> send a stable `device_id` or every submission is rejected
+> `device_not_bound`. Don't present this as production-grade security.
 >
 > **Changed in v4 — action required if you read these fields:**
 > - `model_version` is now `palm_256_l2_fp32_v4`; pre-v4 templates are
@@ -92,7 +94,10 @@ need to derive the doc ID from an email.
   "model_version": "palm_256_l2_fp32_v4",
   "consent": true,
   "consent_at": "2026-07-27T11:59:48.278769",
-  "bound_device_id": "abc123...",      // NOT set/enforced in this pilot build
+  "bound_device_id": "abc123...",      // ENFORCED: set on first successful
+                                       // mark (or by claimStudentDevice at
+                                       // sign-in); cleared only by
+                                       // releaseStudentDevice (staff).
   "device_bound_at": "2026-07-27T12:00:00.000Z",
   "created_at": "2026-07-27T06:27:44.872Z",
   "updated_at": "2026-07-27T12:00:11.059118",

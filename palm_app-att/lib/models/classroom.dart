@@ -58,6 +58,23 @@ class Classroom {
   final int boundarySamples;
   final bool wifiIndiscriminate;
 
+  /// True when a staff member SET this boundary by walking the room, rather
+  /// than the server learning it from accepted attendance.
+  ///
+  /// Load-bearing on the server: `foldBoundarySample` keeps collecting deltas
+  /// for diagnostics but stops recomputing `boundary_db` once this is set, so
+  /// a boundary someone deliberately walked out is not quietly replaced a
+  /// hundred marks later by one inferred from data.
+  final bool boundaryManual;
+  final DateTime? boundarySetAt;
+
+  /// Server-side clamp on any boundary, learned or manual
+  /// (`BOUNDARY_CLAMP_MIN`/`MAX` in functions/wifi_anchor.js). Restated here so
+  /// the UI can constrain the control instead of letting someone set a value
+  /// the server will silently narrow.
+  static const double boundaryMinDb = 8;
+  static const double boundaryMaxDb = 18;
+
   const Classroom({
     required this.classroomId,
     this.building,
@@ -74,6 +91,8 @@ class Classroom {
     this.boundaryDb,
     this.boundarySamples = 0,
     this.wifiIndiscriminate = false,
+    this.boundaryManual = false,
+    this.boundarySetAt,
   });
 
   bool get isFingerprinted => wifiFingerprint.isNotEmpty;
@@ -111,5 +130,7 @@ class Classroom {
         boundaryDb: (d['boundary_db'] as num?)?.toDouble(),
         boundarySamples: (d['boundary_samples'] as num?)?.toInt() ?? 0,
         wifiIndiscriminate: d['wifi_indiscriminate'] as bool? ?? false,
+        boundaryManual: d['boundary_manual'] as bool? ?? false,
+        boundarySetAt: _coerceTimestamp(d['boundary_set_at']),
       );
 }

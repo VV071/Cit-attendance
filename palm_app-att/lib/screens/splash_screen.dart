@@ -81,6 +81,42 @@ class _SplashScreenState extends ConsumerState<SplashScreen>
       // advisors/admins go to their session home; everyone else is a student.
       final staff = await ref.read(staffProfileProvider.future);
       if (!mounted) return;
+
+      // ── One registered device per student ────────────────────────────────
+      //
+      // Checked HERE, before the student reaches their home screen, so that
+      // "you're signed in on another phone" is something they learn while
+      // sitting down — not something they discover as an unexplained
+      // rejection with a five-minute attendance window running.
+      //
+      // Students only. Staff are not device-bound: an advisor may legitimately
+      // open a period from a spare handset, and locking that down would risk
+      // stranding a whole class rather than one person.
+      //
+      // Advisory only. The real enforcement is in submitAttendance, which
+      // repeats the check server-side where a modified client cannot skip it.
+      // That is why a failed check here (offline, function cold) is treated as
+      // a pass — being lenient costs nothing and being strict would lock a
+      // student out of their own app over a flaky connection.
+      if (staff == null) {
+        setState(() => _status = 'Checking your device…');
+        final deviceId = await ref.read(deviceServiceProvider).deviceId();
+        final claim =
+            await ref.read(deviceBindingServiceProvider).claim(deviceId);
+        if (!mounted) return;
+        if (claim.blocksUse) {
+          // Sign out first, so "Sign in again" below is a real way forward
+          // rather than dropping them straight back into the same block.
+          await ref.read(authServiceProvider).signOut();
+          if (!mounted) return;
+          setState(() {
+            _status = claim.message;
+            _failed = true;
+          });
+          return;
+        }
+      }
+
       final route = staff == null
           ? '/home'
           : (staff.isCoordinator ? '/manage-advisors' : '/advisor');
@@ -174,12 +210,24 @@ class _SplashScreenState extends ConsumerState<SplashScreen>
               const SizedBox(height: AppTheme.spacingXxl),
 
               // Status
+              // Constrained and centred: this is normally a two-word progress
+              // label, but it also carries the device-conflict explanation,
+              // which is a full paragraph. Unbounded it would run to the
+              // screen edges and, on a small phone, overflow the column.
               AnimatedSwitcher(
                 duration: const Duration(milliseconds: 300),
-                child: Text(
-                  _status,
+                child: ConstrainedBox(
                   key: ValueKey(_status),
-                  style: AppTheme.bodySmall,
+                  constraints: const BoxConstraints(maxWidth: 320),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: AppTheme.spacingLg),
+                    child: Text(
+                      _status,
+                      style: AppTheme.bodySmall,
+                      textAlign: TextAlign.center,
+                    ),
+                  ),
                 ),
               ),
 

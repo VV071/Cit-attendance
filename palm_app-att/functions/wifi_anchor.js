@@ -118,8 +118,28 @@ export function foldBoundarySample(existing, deltaDb) {
   const samples = (existing?.boundary_samples ?? 0) + 1;
   const out = { boundary_deltas: deltas, boundary_samples: samples };
 
+  // A MANUALLY SET boundary is never overwritten by the learner.
+  //
+  // Someone walked to the edge of that room and set this deliberately. Having
+  // it silently replaced a hundred accepted marks later — by a figure derived
+  // from the very students the boundary is meant to bound — would make the
+  // control untrustworthy: staff would set it, watch it drift, and stop using
+  // it. Samples keep accumulating either way, so `boundary_raw_p95` still
+  // shows what the data WOULD suggest and the two can be compared.
+  const manual = existing?.boundary_manual === true;
   const dueForRecompute =
+    !manual &&
     samples >= BOUNDARY_MIN_SAMPLES_FOR_LEARNING && samples % BOUNDARY_RECOMPUTE_EVERY === 0;
+
+  // Still surface what the data says about a manually-set room, without acting
+  // on it — that is how a wrong manual boundary gets noticed.
+  if (manual && samples >= BOUNDARY_MIN_SAMPLES_FOR_LEARNING &&
+      samples % BOUNDARY_RECOMPUTE_EVERY === 0) {
+    const sorted = [...deltas].sort((a, b) => a - b);
+    out.boundary_raw_p95 = percentile(sorted, 95);
+    out.wifi_indiscriminate = out.boundary_raw_p95 >= INDISCRIMINATE_P95_DB;
+  }
+
   if (dueForRecompute) {
     const sorted = [...deltas].sort((a, b) => a - b);
     const p95 = percentile(sorted, 95);

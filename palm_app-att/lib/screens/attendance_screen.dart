@@ -295,16 +295,35 @@ class _AttendanceScreenState extends ConsumerState<AttendanceScreen> {
       );
 
   Widget _ready() {
-    final room = _session?.classroomId ?? _profile?.assignedClassroom ?? '—';
+    final s = _session;
+    final room = s?.venueName ?? s?.classroomId ?? _profile?.assignedClassroom ?? '—';
+    // Which class this actually is. "Period 3 is open" means nothing without a
+    // timetable to hand; the subject is what a student recognises, and it is
+    // also the check that stops someone marking themselves present for the
+    // wrong hour. Falls back to the period number, then to a generic label,
+    // for legacy sessions that carry neither.
+    final title = s?.label ?? 'Session open';
+    final period = s?.periodNo;
+    final timing = (s?.periodStart != null && s?.periodEnd != null)
+        ? '${s!.periodStart} – ${s.periodEnd}'
+        : null;
     return GlassmorphicCard(
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
           const Icon(Icons.location_on_outlined, color: AppTheme.accentCyan, size: 40),
           const SizedBox(height: AppTheme.spacingMd),
-          Text('Session open', style: AppTheme.headlineLarge),
+          Text(title, style: AppTheme.headlineLarge, textAlign: TextAlign.center),
           const SizedBox(height: 6),
-          Text('Classroom $room', style: AppTheme.bodyMedium),
+          Text(
+            [
+              if (period != null) 'Period $period',
+              if (timing != null) timing,
+              'Room $room',
+            ].join(' · '),
+            style: AppTheme.bodyMedium,
+            textAlign: TextAlign.center,
+          ),
           const SizedBox(height: 4),
           Text('We\'ll confirm Wi-Fi, location, then scan your palm.',
               style: AppTheme.bodySmall, textAlign: TextAlign.center),

@@ -176,3 +176,102 @@ class WifiScanService {
     return WifiFingerprintCapture(aps: kept, passesWithResults: passesWithResults);
   }
 }
+
+/// One live reading of a single access point while the admin walks the room.
+class WifiLiveReading {
+  /// Signal strength in dBm (negative; closer to 0 is stronger). Null when the
+  /// AP was not in the most recent results at all — which is itself the most
+  /// useful reading there is, because it means the admin has walked out of the
+  /// radio's range entirely.
+  final int? rssi;
+
+  /// When the platform last published a scan containing this reading.
+  final DateTime at;
+
+  /// True when this came from a scan WE asked for, false when it came from the
+  /// platform's own cache.
+  ///
+  /// Worth surfacing: a cached value can be tens of seconds old, and an admin
+  /// walking a room needs to know whether the number in front of them
+  /// describes where they are standing now or where they were standing before.
+  final bool fresh;
+
+  const WifiLiveReading({required this.rssi, required this.at, required this.fresh});
+
+  bool get visible => rssi != null;
+}
+
+/// Live monitoring of ONE access point, for the manual room-boundary tool.
+///
+/// ── The platform constraint this is shaped around ─────────────────────────
+///
+/// Android 9+ throttles a foreground app to FOUR `startScan()` calls every two
+/// minutes. There is no way around it for a non-privileged app, so a genuinely
+/// continuous dBm readout is not something this can deliver, and pretending
+/// otherwise would just produce a number that silently stops changing.
+///
+/// What it does instead is use both sources the platform offers:
+///
+///   * `startScan()` on a [scanEvery] cadence — one every 30 s by default,
+///     which is exactly the sustainable rate (4 per 2 min) and leaves nothing
+///     spare, so nothing else should scan while this is running.
+///   * `getScannedResults()` polled every [pollEvery] — this is NOT throttled
+///     and returns whatever the platform last published, including scans the
+///     SYSTEM initiated on its own. In practice that makes the reading update
+///     more often than our own cadence alone would.
+///
+/// Every reading is stamped with [WifiLiveReading.fresh] and its age so the UI
+/// can be honest about which of the two it is showing.
+extension WifiLiveWatch on WifiScanService {
+  Stream<WifiLiveReading> watchAp(
+    String bssid, {
+    Duration pollEvery = const Duration(seconds: 2),
+    Duration scanEvery = const Duration(seconds: 30),
+  }) async* {
+    final target = bssid.toLowerCase();
+    DateTime lastScanRequest = DateTime.fromMillisecondsSinceEpoch(0);
+    var lastWasOurs = false;
+
+    while (true) {
+      final now = DateTime.now();
+
+      // Ask for a fresh scan on the sustainable cadence. Failure is ignored on
+      // purpose: a throttled startScan behaves exactly like an error, and the
+      // cached read below is still worth doing either way.
+      if (now.difference(lastScanRequest) >= scanEvery) {
+        lastScanRequest = now;
+        try {
+          lastWasOurs = await WiFiScan.instance.startScan();
+        } catch (_) {
+          lastWasOurs = false;
+        }
+      }
+
+      int? rssi;
+      try {
+        if (await WiFiScan.instance.canGetScannedResults() ==
+            CanGetScannedResults.yes) {
+          final results = await WiFiScan.instance.getScannedResults();
+          for (final a in results) {
+            if (a.bssid.toLowerCase() == target) {
+              rssi = a.level;
+              break;
+            }
+          }
+        }
+      } catch (_) {
+        // Leave rssi null — reported as "out of range", which is the honest
+        // reading when we cannot see the AP for any reason.
+      }
+
+      yield WifiLiveReading(
+        rssi: rssi,
+        at: DateTime.now(),
+        fresh: lastWasOurs &&
+            DateTime.now().difference(lastScanRequest) < const Duration(seconds: 6),
+      );
+
+      await Future.delayed(pollEvery);
+    }
+  }
+}

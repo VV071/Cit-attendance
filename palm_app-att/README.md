@@ -29,8 +29,8 @@
 > against an operating margin of 0.077. Expect false rejects.
 >
 > **Manual marking by the session opener (Absent / OD / Other + reason) remains
-> the backstop** and is deliberately not removed. Device binding is still **not
-> enforced**.
+> the backstop** and is deliberately not removed. Device binding **is now
+> enforced** — one registered handset per student (§5a).
 
 Single mobile app for **both** palm enrollment and daily attendance marking, on
 the student's own phone. Verification is **server-side and 1:1**.
@@ -239,7 +239,14 @@ enrolled), read back through `listSectionRoster` (which cross-references Auth's
    deployed one, else `model_version_mismatch` (see §6a).
 2c. **Pilot allowlist** — student's `section` must be in
    `config/pilot.sections`, else `section_not_in_pilot` (see §6b).
-3. ~~Device binding~~ — **deliberately not enforced in this build** (§5a).
+3. **Device binding** — one registered handset per student, **enforced**.
+   Bound trust-on-first-use (the first device to mark attendance, or to call
+   `claimStudentDevice` at sign-in, wins) and moved only by a staff member
+   calling `releaseStudentDevice`. A submission with no `device_id`, or one
+   from a different device, is rejected `device_not_bound`. The sign-in
+   claim is a courtesy so a student learns before they are standing in a
+   classroom; this check is the control, because a client can skip the
+   claim but not the server.
 4. **Duplicate** — no existing `present` record for this student + session.
 5. **Palm 1:1** — hand-side gate first, then **one** cosine comparison against
    that student's own template, versus the config threshold.
@@ -259,17 +266,38 @@ including early bails like `model_version_mismatch` and `section_not_in_pilot`.
 Rejections previously wrote nothing, which would have left weekly pilot review
 blind to exactly the false-reject complaints it exists to catch.
 
-### §5a. Device binding — NOT enforced (deliberate, pilot-only)
+### §5a. Device binding — one registered handset per student (ENFORCED)
 
-`device_id` is still collected and written to every attendance record (useful
-pilot signal: it shows if one handset submits for many students), but it does
-**not** gate accept/reject, and no binding is written. The active layers for
-this pilot are **palm + Wi-Fi fingerprint + session window**.
+A student's account is tied to one device. `bound_device_id` is set
+**trust-on-first-use** — by `claimStudentDevice` when they sign in, or by the
+first attendance they successfully mark — and from then on a submission from
+any other handset is rejected `device_not_bound`. A submission carrying **no**
+`device_id` is rejected too: treating "didn't tell us" as "allowed" would make
+the whole control opt-out from the client side.
 
-This is a temporary, intentional relaxation for pilot simplicity — not an
-oversight. Re-enabling it is a candidate before any wider rollout; note that
-`bound_device_id` is deliberately not student-writable (see `firestore.rules`)
-precisely so a binding can't be reassigned from a handset.
+Two places enforce it, on purpose:
+
+| where | what it does | why both |
+|---|---|---|
+| `claimStudentDevice` (sign-in) | Refuses the *new* handset and explains | A student learns at sign-in, not from an unexplained rejection with a 5-minute window running |
+| `submitAttendance` | Refuses the *submission* | A modified client can skip the claim; it cannot skip the server |
+
+The binding is only bound on a mark that is actually accepted. Binding on a
+rejected attempt would let a failed try from a borrowed handset permanently
+claim the binding and lock the real owner out.
+
+**Recovery is a staff action.** `releaseStudentDevice` clears the binding for a
+student in the caller's own section (coordinators and HODs, anyone), and is
+surfaced on the roster row in *Assign students*. Without that, a lost or
+replaced phone is a permanent lockout, and a control with no recovery path gets
+switched off in week one. Every release is stamped with who did it.
+
+Deliberately NOT auto-stealing: a new sign-in does not take the binding. If it
+did, anyone holding a student's credentials could take it, and the real student
+would be the one locked out with no idea why.
+
+`bound_device_id` remains not student-writable (see `firestore.rules`) so a
+binding can never be reassigned from a handset.
 
 ### §6a. Model-version gate — re-enrollment after a model change
 

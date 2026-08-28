@@ -11,6 +11,66 @@ import 'hand_detector.dart';
 import 'wifi_scan_service.dart';
 import 'wire_codec.dart';
 
+/// Where a period sits relative to the clock.
+///
+/// [untimed] is NOT an error state — a timetable entry may legitimately carry
+/// no start/end, and a period like that can never be judged against the clock.
+/// It is kept distinct from [over] so the UI can say "no timing set for this
+/// period" instead of the flatly wrong "period is over".
+enum PeriodPhase { upcoming, live, over, untimed }
+
+/// Campus wall-clock, in minutes since midnight Asia/Kolkata.
+///
+/// The whole system decides in campus-local time — `openSession` refuses a
+/// period outside its own hours, day plans are keyed by IST date — while the
+/// phone may be set to any timezone at all. Reading `DateTime.now().hour`
+/// therefore puts a student in Dubai an hour and a half out of step with the
+/// period they are standing in.
+///
+/// ADVISORY ONLY. This decides what the UI SHOWS — which period is
+/// highlighted, what the countdown reads. It never decides what is permitted:
+/// the server re-derives the period window from its own clock on every open
+/// and every submission, so a phone with a wrong time sees a wrong screen and
+/// gets exactly the same verdicts.
+class CampusClock {
+  CampusClock._();
+
+  /// Asia/Kolkata is UTC+05:30 year-round — no DST, no historical shift within
+  /// any period this app operates over — so the offset can be a constant
+  /// rather than a timezone database.
+  static const Duration istOffset = Duration(minutes: 330);
+
+  /// Campus-local time now, derived from UTC so the device's own timezone
+  /// setting cannot move it.
+  static DateTime now() => DateTime.now().toUtc().add(istOffset);
+
+  /// Minutes since campus midnight, 0..1439.
+  static int nowMinutes() {
+    final t = now();
+    return t.hour * 60 + t.minute;
+  }
+
+  /// Campus-local calendar date as `yyyy-MM-dd`.
+  static String today() => now().toIso8601String().substring(0, 10);
+
+  /// Parse `"HH:mm"` (or `"H:mm"`) into minutes since midnight, or null if it
+  /// is absent or malformed.
+  ///
+  /// Returns null rather than throwing or defaulting to 0: a period with a
+  /// broken time string must read as [PeriodPhase.untimed], not as one that
+  /// started at midnight and is therefore permanently over.
+  static int? parseHhMm(String? s) {
+    if (s == null) return null;
+    final parts = s.trim().split(':');
+    if (parts.length < 2) return null;
+    final h = int.tryParse(parts[0]);
+    final m = int.tryParse(parts[1]);
+    if (h == null || m == null) return null;
+    if (h < 0 || h > 23 || m < 0 || m > 59) return null;
+    return h * 60 + m;
+  }
+}
+
 /// One period of a section's day, as the server resolved it.
 class DayPlanPeriod {
   final int no;
@@ -58,6 +118,55 @@ class DayPlanPeriod {
         'staff_uid': staffUid, 'subject': subject,
         'is_override': isOverride, 'is_substitute': isSubstitute,
       };
+
+  // ── Clock helpers ─────────────────────────────────────────────────────────
+  //
+  // All take `nowMinutes` rather than reading the clock themselves. A screen
+  // rendering a list of periods must judge every row against ONE instant, or a
+  // list drawn across a minute boundary can show two periods live at once. It
+  // also makes every one of these directly testable without faking time.
+
+  /// Start of this period, in minutes since campus midnight. Null when the
+  /// period carries no usable start time.
+  int? get startMinutes => CampusClock.parseHhMm(start);
+
+  /// End of this period. Null when unusable — see [startMinutes].
+  int? get endMinutes => CampusClock.parseHhMm(end);
+
+  /// `"09:00 – 09:50"`, or an empty string when this period has no timing set.
+  ///
+  /// Empty rather than a placeholder so callers can choose their own wording;
+  /// the period list says "no timing set", which is more use than a dash.
+  String get timeRange =>
+      (start.isEmpty || end.isEmpty) ? '' : '$start – $end';
+
+  /// Where this period sits relative to [nowMinutes].
+  ///
+  /// The window is half-open, `[start, end)` — matching `openSession`'s own
+  /// period gate exactly. A period is NOT live at its own end minute, so two
+  /// back-to-back periods can never both report live.
+  PeriodPhase phaseAt(int nowMinutes) {
+    final s = startMinutes, e = endMinutes;
+    if (s == null || e == null || e <= s) return PeriodPhase.untimed;
+    if (nowMinutes < s) return PeriodPhase.upcoming;
+    if (nowMinutes < e) return PeriodPhase.live;
+    return PeriodPhase.over;
+  }
+
+  /// How long until this period starts, or null if it is not [upcoming].
+  Duration? startsInFrom(int nowMinutes) {
+    final s = startMinutes;
+    if (s == null || nowMinutes >= s) return null;
+    return Duration(minutes: s - nowMinutes);
+  }
+
+  /// How much of this period is left, or null if it is not [live].
+  Duration? remainingFrom(int nowMinutes) {
+    final s = startMinutes, e = endMinutes;
+    if (s == null || e == null) return null;
+    if (nowMinutes < s || nowMinutes >= e) return null;
+    return Duration(minutes: e - nowMinutes);
+  }
 }
 
 /// The one small document per section per day (build brief §3).
@@ -240,6 +349,13 @@ class TimetableService {
     // non-empty; an empty/omitted scan just means this session falls back to
     // the venue's stored fingerprint, same as before this shipped.
     List<WifiAccessPointInfo> wifi = const [],
+    // How many frames each capture gate rejected building this probe. Staff
+    // scan through the SAME pipeline students do, on the same range of phones,
+    // so a device that cannot produce a clean palm frame locks an advisor out
+    // of opening their own period — the most disruptive form of the fault.
+    // Recorded for the same reason it is on a student's submission: so the
+    // next report of "it won't scan on my phone" arrives with evidence.
+    Map<String, dynamic>? captureGates,
   }) async {
     final res = await _functions.httpsCallable('openSession').call({
       'section_id': sectionId,
@@ -249,6 +365,7 @@ class TimetableService {
       'embedding_packed': WireCodec.packEmbeddingInt8(probeEmbedding),
       'hand_side': handSide.label,
       if (wifi.isNotEmpty) 'wifi_packed': WireCodec.packWifiScan(wifi),
+      'capture_gates': captureGates,
     });
     return OpenedSession.fromMap((res.data as Map));
   }
@@ -262,6 +379,7 @@ class TimetableService {
     List<PassTemplate> passTemplates = const [],
     Map<String, dynamic>? illumination,
     Map<String, dynamic>? pose,
+    Map<String, dynamic>? captureGates,
   }) async {
     await _functions.httpsCallable('enrollStaffPalm').call({
       // The averaged vector, still sent so anything reading the legacy single
@@ -284,6 +402,7 @@ class TimetableService {
       'model_version': modelVersion,
       'illumination': illumination,
       'pose': pose,
+      'capture_gates': captureGates,
     });
   }
 
@@ -397,10 +516,12 @@ class TimetableService {
 
   /// Campus-local date (Asia/Kolkata). Only used to pick a cache key and to
   /// default a request — every decision that matters uses SERVER time.
-  static String _todayIst() {
-    final ist = DateTime.now().toUtc().add(const Duration(minutes: 330));
-    return ist.toIso8601String().substring(0, 10);
-  }
+  ///
+  /// Delegates to [CampusClock] rather than recomputing the offset: two
+  /// independent definitions of "today on campus" is exactly the kind of thing
+  /// that agrees for months and then disagrees for one hour at a boundary,
+  /// putting a cache key on one date and the screen on another.
+  static String _todayIst() => CampusClock.today();
 
   /// Human-readable message for the year-3 rejection codes.
   static String messageFor(Object e) {

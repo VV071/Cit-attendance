@@ -81,6 +81,31 @@ class _WifiFingerprintScreenState extends ConsumerState<WifiFingerprintScreen> {
   String? _error;
   String? _warning;
 
+  // ── Manual room boundary ─────────────────────────────────────────────────
+  //
+  // The boundary is how far the registered AP's signal may drop, in dB,
+  // between the advisor's scan at session-open and a student's, before that
+  // student counts as outside the room. The server can learn it from accepted
+  // attendance, but that needs ~100 marks per venue — so until then every room
+  // runs on one generic default, and a corner room and a lab share a number
+  // that fits neither. Walking the room and setting it takes a minute.
+  StreamSubscription<WifiLiveReading>? _liveSub;
+  WifiLiveReading? _live;
+
+  /// Boundary the admin has chosen, in dB. Null until they set one; the room
+  /// then keeps whatever it already had (learned, or the server default).
+  double? _boundaryDb;
+
+  /// Strongest reading seen since monitoring started — the reference the live
+  /// delta is measured against.
+  ///
+  /// Taken from the LIVE readings rather than from the capture's median,
+  /// because the two are measured differently: the capture is a median over
+  /// three passes, while the walk-out delta the server actually compares is
+  /// between two single scans. Measuring the boundary against a number derived
+  /// a different way would bake in an offset nobody could see.
+  int? _referenceRssi;
+
   @override
   void initState() {
     super.initState();
@@ -115,6 +140,7 @@ class _WifiFingerprintScreenState extends ConsumerState<WifiFingerprintScreen> {
 
   @override
   void dispose() {
+    _liveSub?.cancel();
     _lookupDebounce?.cancel();
     _classroomCtrl.dispose();
     _roomCtrl.dispose();
@@ -152,6 +178,43 @@ class _WifiFingerprintScreenState extends ConsumerState<WifiFingerprintScreen> {
     } finally {
       if (mounted) setState(() => _loadingExisting = false);
     }
+  }
+
+  /// Begin (or restart) live monitoring of the selected AP.
+  void _startLiveMonitor() {
+    final ap = _selected;
+    _liveSub?.cancel();
+    _liveSub = null;
+    setState(() {
+      _live = null;
+      _referenceRssi = null;
+    });
+    if (ap == null) return;
+    _liveSub = ref
+        .read(wifiScanServiceProvider)
+        .watchAp(ap.bssid)
+        .listen((r) {
+      if (!mounted) return;
+      setState(() {
+        _live = r;
+        // The reference is the strongest we have seen while standing here —
+        // i.e. as close to the AP as the admin got. Everything after is a
+        // measured drop away from that point.
+        if (r.rssi != null && (_referenceRssi == null || r.rssi! > _referenceRssi!)) {
+          _referenceRssi = r.rssi;
+        }
+      });
+    });
+  }
+
+  /// Current drop from the reference, in dB, or null when it cannot be
+  /// measured (no reading yet, or the AP is out of range entirely).
+  int? get _liveDeltaDb {
+    final ref0 = _referenceRssi;
+    final now = _live?.rssi;
+    if (ref0 == null || now == null) return null;
+    final d = ref0 - now;
+    return d < 0 ? 0 : d;
   }
 
   void _onClassroomChanged(String value) {
@@ -201,6 +264,9 @@ class _WifiFingerprintScreenState extends ConsumerState<WifiFingerprintScreen> {
       };
       _warning = _error == null ? _warnAbout(result) : null;
     });
+    // Start watching whatever got pre-selected, so the boundary tool is live
+    // the moment the capture finishes rather than needing another tap.
+    _startLiveMonitor();
   }
 
   /// Advisory checks on the AP that will actually be registered. None of these
@@ -271,6 +337,7 @@ class _WifiFingerprintScreenState extends ConsumerState<WifiFingerprintScreen> {
             building: _buildingCtrl.text.trim(),
             floor: _floorCtrl.text.trim(),
             isLab: _isLab,
+            boundaryDb: _boundaryDb,
           );
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
@@ -282,10 +349,21 @@ class _WifiFingerprintScreenState extends ConsumerState<WifiFingerprintScreen> {
       // Re-read and show the stored record rather than popping. _loadExisting
       // is what actually proves the write landed: a fresh read, not a local
       // echo of what we just sent.
+      // Stop the live monitor along with the selection it was watching —
+      // otherwise it keeps scanning in the background against an AP that is no
+      // longer selected, burning the 4-scans-per-2-minutes budget that the
+      // next capture needs.
+      _liveSub?.cancel();
+      _liveSub = null;
       setState(() {
         _candidates = [];
         _selected = null;
         _warning = null;
+        _live = null;
+        _referenceRssi = null;
+        // Cleared so the re-read below shows what was actually STORED rather
+        // than the value still sitting in the form.
+        _boundaryDb = null;
       });
       await _loadExisting(id);
       await _loadRegistered();
@@ -447,6 +525,8 @@ class _WifiFingerprintScreenState extends ConsumerState<WifiFingerprintScreen> {
                 ),
                 const SizedBox(height: AppTheme.spacingSm),
                 ..._candidates.map(_candidateTile),
+                const SizedBox(height: AppTheme.spacingLg),
+                _boundaryCard(),
                 const SizedBox(height: AppTheme.spacingLg),
                 SizedBox(
                   width: double.infinity,
@@ -692,17 +772,217 @@ class _WifiFingerprintScreenState extends ConsumerState<WifiFingerprintScreen> {
     );
   }
 
+  /// Walk the room, watch the signal drop, set the boundary where the room
+  /// ends.
+  ///
+  /// ── What the number means ────────────────────────────────────────────────
+  ///
+  /// At session-open the advisor's phone records the registered AP's strength.
+  /// Every student's scan is then compared against that: if their reading has
+  /// dropped by more than the boundary, they are judged to be outside the
+  /// room. So the boundary is not a distance — it is "how much weaker the
+  /// signal is allowed to get before I stop believing you are in here", and
+  /// the only honest way to pick it is to stand where the room ends and read
+  /// the drop off the screen.
+  ///
+  /// ── The platform limit, stated plainly ───────────────────────────────────
+  ///
+  /// Android throttles an app to four Wi-Fi scans every two minutes, so this
+  /// cannot update continuously however it is written. It refreshes as often
+  /// as the platform allows and labels each reading with its age, so the
+  /// person walking knows whether the number describes where they are standing
+  /// now. Walk slowly, and pause a few seconds at the boundary.
+  Widget _boundaryCard() {
+    final ap = _selected;
+    if (ap == null) return const SizedBox.shrink();
+
+    final live = _live;
+    final delta = _liveDeltaDb;
+    final ageSec =
+        live == null ? null : DateTime.now().difference(live.at).inSeconds;
+    final existingBoundary = _existing?.boundaryDb;
+
+    return GlassmorphicCard(
+      margin: EdgeInsets.zero,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              const Icon(Icons.straighten, size: 18, color: AppTheme.accentCyan),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text('Set the room boundary',
+                    style: AppTheme.headlineMedium.copyWith(fontSize: 16)),
+              ),
+            ],
+          ),
+          const SizedBox(height: 4),
+          Text(
+            'Stand next to the access point, then walk to the far edge of the '
+            'room — the doorway, or the back wall. Watch the drop, and set the '
+            'boundary where the room ends.',
+            style: AppTheme.labelSmall,
+          ),
+          const SizedBox(height: AppTheme.spacingMd),
+
+          // ── Live readout ────────────────────────────────────────────────
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.end,
+            children: [
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text('SIGNAL NOW', style: AppTheme.labelSmall),
+                    Text(
+                      live == null
+                          ? '—'
+                          : (live.rssi == null
+                              ? 'out of range'
+                              : '${live.rssi} dBm'),
+                      style: AppTheme.dataMedium.copyWith(
+                        color: live?.rssi == null
+                            ? AppTheme.warningAmber
+                            : AppTheme.textPrimary,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text('DROP FROM STRONGEST', style: AppTheme.labelSmall),
+                    Text(
+                      delta == null ? '—' : '$delta dB',
+                      style:
+                          AppTheme.dataMedium.copyWith(color: AppTheme.accentCyan),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 4),
+          Text(
+            live == null
+                ? 'Waiting for the first reading…'
+                : [
+                    if (_referenceRssi != null) 'strongest $_referenceRssi dBm',
+                    if (ageSec != null)
+                      ageSec <= 3 ? 'just now' : '${ageSec}s ago',
+                    if (!live.fresh) 'from the system scan',
+                  ].join(' · '),
+            style: AppTheme.labelSmall,
+          ),
+          const SizedBox(height: 2),
+          // The constraint, where the person affected by it will read it.
+          Text(
+            'Android limits Wi-Fi scans to 4 every 2 minutes, so this updates '
+            'every few seconds at best. Pause where you stop.',
+            style:
+                AppTheme.labelSmall.copyWith(color: AppTheme.textHint, fontSize: 10),
+          ),
+
+          const SizedBox(height: AppTheme.spacingMd),
+          SizedBox(
+            width: double.infinity,
+            child: OutlinedButton.icon(
+              onPressed: delta == null
+                  ? null
+                  : () => setState(() => _boundaryDb = delta
+                      .toDouble()
+                      .clamp(Classroom.boundaryMinDb, Classroom.boundaryMaxDb)),
+              icon: const Icon(Icons.my_location, size: 18),
+              label: Text(delta == null
+                  ? 'Walk to the edge, then set the boundary'
+                  : 'Set boundary here ($delta dB)'),
+            ),
+          ),
+
+          // ── The chosen value, adjustable by hand ────────────────────────
+          if (_boundaryDb != null) ...[
+            const SizedBox(height: AppTheme.spacingMd),
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    'Boundary: ${_boundaryDb!.toStringAsFixed(0)} dB',
+                    style: AppTheme.dataSmall,
+                  ),
+                ),
+                TextButton(
+                  onPressed: () => setState(() => _boundaryDb = null),
+                  child: Text('Clear', style: AppTheme.labelSmall),
+                ),
+              ],
+            ),
+            Slider(
+              value: _boundaryDb!,
+              min: Classroom.boundaryMinDb,
+              max: Classroom.boundaryMaxDb,
+              // One stop per dB — the unit the server actually compares in.
+              divisions:
+                  (Classroom.boundaryMaxDb - Classroom.boundaryMinDb).round(),
+              label: '${_boundaryDb!.toStringAsFixed(0)} dB',
+              activeColor: AppTheme.accentCyan,
+              onChanged: (v) => setState(() => _boundaryDb = v),
+            ),
+            Text(
+              // Both directions of the trade, because neither is safe by
+              // default and the person setting it has to choose.
+              'Tighter (${Classroom.boundaryMinDb.toStringAsFixed(0)} dB) refuses '
+              'students just outside the room, but will also refuse some who '
+              'are inside it. Looser '
+              '(${Classroom.boundaryMaxDb.toStringAsFixed(0)} dB) accepts '
+              'everyone in the room, and some in the corridor.',
+              style: AppTheme.labelSmall,
+            ),
+          ] else if (existingBoundary != null) ...[
+            const SizedBox(height: AppTheme.spacingSm),
+            Text(
+              _existing!.boundaryManual
+                  ? 'Currently set by hand to '
+                      '${existingBoundary.toStringAsFixed(0)} dB. Saving without '
+                      'setting a new one keeps it.'
+                  : 'Currently ${existingBoundary.toStringAsFixed(0)} dB, learned '
+                      'from ${_existing!.boundarySamples} accepted marks. Setting '
+                      'one by hand replaces it and stops it drifting.',
+              style: AppTheme.labelSmall,
+            ),
+          ] else ...[
+            const SizedBox(height: AppTheme.spacingSm),
+            Text(
+              'No boundary set for this room yet — it is using the generic '
+              'default until enough attendance has been marked here to learn '
+              'one. Setting it by hand skips that wait.',
+              style: AppTheme.labelSmall,
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
   Widget _candidateTile(WifiAccessPointInfo ap) {
     final selected = _selected?.bssid == ap.bssid;
     final hotspot = _looksLikeHotspot(ap.ssid);
     return GestureDetector(
-      onTap: () => setState(() {
-        _selected = ap;
-        _warning = hotspot
-            ? '"${ap.ssid}" looks like a personal hotspot — it moves with its '
-                'owner. Prefer a wall-mounted campus AP.'
-            : null;
-      }),
+      onTap: () {
+        setState(() {
+          _selected = ap;
+          _warning = hotspot
+              ? '"${ap.ssid}" looks like a personal hotspot — it moves with its '
+                  'owner. Prefer a wall-mounted campus AP.'
+              : null;
+        });
+        // The boundary is measured against ONE access point, so switching the
+        // selection invalidates the reference and every reading taken against
+        // it. Restart rather than carry a delta from the previous AP.
+        _startLiveMonitor();
+      },
       child: GlassmorphicCard(
         margin: const EdgeInsets.only(bottom: 6),
         padding: const EdgeInsets.all(12),

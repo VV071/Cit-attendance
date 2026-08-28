@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -7,6 +9,7 @@ import '../models/attendance_record.dart';
 import '../models/attendance_session.dart';
 import '../providers/providers.dart';
 import '../services/staff_service.dart';
+import '../services/timetable_service.dart';
 import '../widgets/glassmorphic_card.dart';
 import '../widgets/particle_background.dart';
 import '../widgets/staff_setup_checklist.dart';
@@ -28,14 +31,75 @@ class _AdvisorHomeScreenState extends ConsumerState<AdvisorHomeScreen> {
   bool _loading = true;
   bool _busy = false;
 
+  /// Today's resolved plan for this advisor's section — what [_nowCard] reads
+  /// to work out which class is happening. Null for a section that has no day
+  /// plan (anything but year 3), which simply hides that card.
+  DayPlan? _plan;
+
+  /// Period numbers that already had a window today, so the card can say
+  /// "already taken" instead of offering an open the server would refuse with
+  /// `period_already_completed`.
+  Set<int> _usedPeriodsToday = const {};
+
+  /// Re-evaluates which period is current as the clock crosses a boundary.
+  ///
+  /// 30 seconds. Nothing here is second-accurate — the card names a period and
+  /// counts minutes — and this screen is often left open on a desk, so a 1 Hz
+  /// rebuild of a live Firestore list would be pure waste.
+  Timer? _clockTick;
+
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addPostFrameCallback((_) => _load());
+    _clockTick = Timer.periodic(const Duration(seconds: 30), (_) {
+      if (mounted) setState(() {});
+    });
+  }
+
+  @override
+  void dispose() {
+    _clockTick?.cancel();
+    super.dispose();
   }
 
   static String? _primarySection(StaffProfile s) =>
       s.section ?? (s.sections.isNotEmpty ? s.sections.first : null);
+
+  /// Today's day plan and which of its periods are already spent — the two
+  /// inputs [_nowCard] needs to say what is happening right now.
+  ///
+  /// Deliberately NON-FATAL. Only year-3 sections have a day plan, and a
+  /// section without one is not an error state — it just has no "now" card.
+  /// Anything that goes wrong here clears the plan rather than propagating,
+  /// because the session controls below this card must keep working whether or
+  /// not the timetable resolved.
+  Future<void> _loadTodayPlan(StaffProfile staff) async {
+    final section = _primarySection(staff);
+    if (section == null) {
+      _plan = null;
+      _usedPeriodsToday = const {};
+      return;
+    }
+    try {
+      final plan = await ref.read(timetableServiceProvider).dayPlan(section);
+      // Which periods have already had a window today, whoever opened them.
+      // Read against the PLAN's own date where there is one: the plan is what
+      // the server resolved, and taking the date from it rather than from this
+      // phone's clock keeps the two from disagreeing near midnight.
+      final sessions = await ref
+          .read(sessionServiceProvider)
+          .sessionsOn(section, plan?.date ?? CampusClock.today());
+      if (!mounted) return;
+      _plan = plan;
+      _usedPeriodsToday =
+          sessions.map((s) => s.periodNo).whereType<int>().toSet();
+    } catch (e) {
+      debugPrint('[AdvisorHomeScreen] day plan unavailable: $e');
+      _plan = null;
+      _usedPeriodsToday = const {};
+    }
+  }
 
   /// Push a route and re-read this screen's state when it returns.
   ///
@@ -96,6 +160,7 @@ class _AdvisorHomeScreenState extends ConsumerState<AdvisorHomeScreen> {
       _staff = staff;
       if (staff != null) {
         _openSession = await ref.read(sessionServiceProvider).myOpenSession(staff.uid);
+        await _loadTodayPlan(staff);
       }
     } catch (e) {
       // A failed reload must not leave the screen stuck on its spinner
@@ -124,6 +189,11 @@ class _AdvisorHomeScreenState extends ConsumerState<AdvisorHomeScreen> {
           );
       if (!mounted) return;
       setState(() => _openSession = session);
+      // Re-read rather than trusting the local object alone: opening consumes
+      // this period for the day, and `_usedPeriodsToday` is what stops the
+      // "now" card offering to open it a second time straight into a
+      // `period_already_completed` refusal.
+      await _load();
     } catch (e) {
       if (!mounted) return;
       debugPrint('[AdvisorHomeScreen] openSession failed: $e');
@@ -141,6 +211,21 @@ class _AdvisorHomeScreenState extends ConsumerState<AdvisorHomeScreen> {
       await ref.read(sessionServiceProvider).closeSession(s.sessionId);
       if (!mounted) return;
       setState(() => _openSession = null);
+      // Same reason as opening: the period is now spent, and the card must
+      // say so rather than inviting a re-open the server will refuse.
+      await _load();
+    } catch (e) {
+      // THIS BLOCK WAS MISSING — there was a `finally` with no `catch`.
+      //
+      // A failed close (permission-denied on a session opened by someone else,
+      // or simply no connection) threw straight out of the button callback as
+      // an unhandled async error. The advisor saw no message at all, and
+      // because the `setState` above never ran, the screen went on showing the
+      // session as open — so the one visible signal said the close had
+      // worked. Students could still mark attendance against it.
+      if (!mounted) return;
+      debugPrint('[AdvisorHomeScreen] closeSession failed: $e');
+      _snack('Could not close the session. Check your connection and try again.');
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -259,6 +344,11 @@ class _AdvisorHomeScreenState extends ConsumerState<AdvisorHomeScreen> {
               // concrete, actionable steps.
               StaffSetupChecklist(staff: staff, onRefresh: _load),
               const SizedBox(height: AppTheme.spacingMd),
+              // WHICH CLASS IS AVAILABLE NOW. First thing under the checklist
+              // because, with opening gated to a period's own hours, it is the
+              // question this screen exists to answer.
+              _nowCard(staff),
+              const SizedBox(height: AppTheme.spacingMd),
               // The LEGACY single-classroom session flow only makes sense for
               // an account that still has classroom_id set (pre-dates the
               // year-3 venue-resolution build). New/migrated advisors never
@@ -282,6 +372,160 @@ class _AdvisorHomeScreenState extends ConsumerState<AdvisorHomeScreen> {
           ),
         ),
       ],
+    );
+  }
+
+  /// The class that is HAPPENING NOW, and the one action available for it.
+  ///
+  /// The advisor home screen used to say nothing at all about the clock: to
+  /// find out which period was theirs to open, an advisor had to go into the
+  /// period list and read the timings. Since `openSession` now refuses anything
+  /// outside a period's own hours, "which period can I open right now" is the
+  /// single most useful thing this screen can answer, so it answers it first.
+  ///
+  /// The period phase is computed from the campus clock the same way
+  /// [OpenPeriodScreen] does; the server remains the authority on whether an
+  /// open is actually permitted.
+  Widget _nowCard(StaffProfile staff) {
+    final plan = _plan;
+    if (plan == null) {
+      // Year-3 sections get a plan; others legitimately do not, and this card
+      // is simply not for them. Silence rather than an error — nothing is
+      // wrong.
+      return const SizedBox.shrink();
+    }
+
+    final now = CampusClock.nowMinutes();
+    final live = _openSession;
+    final liveLeft = (live != null && live.isOpen)
+        ? live.closesAt.difference(DateTime.now())
+        : null;
+
+    DayPlanPeriod? current;
+    DayPlanPeriod? next;
+    for (final p in plan.periods) {
+      switch (p.phaseAt(now)) {
+        case PeriodPhase.live:
+          current ??= p;
+        case PeriodPhase.upcoming:
+          next ??= p;
+        case PeriodPhase.over:
+        case PeriodPhase.untimed:
+          break;
+      }
+    }
+
+    // A window this advisor already has running takes precedence over
+    // everything: it is the thing with a deadline attached.
+    if (liveLeft != null && !liveLeft.isNegative) {
+      return _nowShell(
+        tone: AppTheme.successGreen,
+        // Names the SUBJECT where the session carries one — an advisor with
+        // back-to-back periods should not have to work out which of them the
+        // running window belongs to.
+        title: '${live!.label} is open',
+        line: [
+          if (live.subject != null && live.periodNo != null) 'P${live.periodNo}',
+          live.venueName ?? live.classroomId,
+          'closes in '
+              '${liveLeft.inMinutes}:${(liveLeft.inSeconds % 60).toString().padLeft(2, '0')}',
+        ].join(' · '),
+        action: null,
+      );
+    }
+
+    if (current != null) {
+      final spent = _usedPeriodsToday.contains(current.no);
+      final leftInPeriod = current.remainingFrom(now);
+      return _nowShell(
+        tone: spent ? AppTheme.textHint : AppTheme.accentCyan,
+        title: 'Period ${current.no} · ${current.timeRange}',
+        line: [
+          current.venueName ?? current.venueId ?? 'No venue set',
+          if (current.subject != null) current.subject!,
+          if (leftInPeriod != null) '${leftInPeriod.inMinutes} min left',
+        ].join(' · '),
+        action: spent
+            ? null
+            : _NowAction(
+                label: 'Open attendance',
+                onPressed: () => _pushThenReload(
+                  '/open-period',
+                  arguments: {'sectionId': _primarySection(staff)},
+                ),
+              ),
+        note: spent ? 'Already taken today.' : null,
+      );
+    }
+
+    if (next != null) {
+      final until = next.startsInFrom(now);
+      return _nowShell(
+        tone: AppTheme.textHint,
+        title: 'No class right now',
+        line: 'Next: period ${next.no} at ${next.start}'
+            '${until != null ? ' · in ${until.inMinutes} min' : ''}',
+        action: null,
+        // The rule, stated once where it will actually be read. An advisor who
+        // taps "Open" at 07:55 and is refused deserves to have known.
+        note: 'Attendance can only be opened while a period is running.',
+      );
+    }
+
+    return _nowShell(
+      tone: AppTheme.textHint,
+      title: 'No more classes today',
+      line: 'Nothing further is timetabled for this section.',
+      action: null,
+    );
+  }
+
+  Widget _nowShell({
+    required Color tone,
+    required String title,
+    required String line,
+    _NowAction? action,
+    String? note,
+  }) {
+    return Container(
+      padding: const EdgeInsets.all(AppTheme.spacingMd),
+      decoration: BoxDecoration(
+        color: AppTheme.surfaceDark,
+        borderRadius: BorderRadius.circular(AppTheme.radiusLg),
+        border: Border.all(color: tone.withOpacity(0.45)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(title, style: AppTheme.headlineMedium),
+                    const SizedBox(height: 2),
+                    Text(line,
+                        style: AppTheme.dataSmall,
+                        overflow: TextOverflow.ellipsis),
+                    if (note != null) ...[
+                      const SizedBox(height: 2),
+                      Text(note, style: AppTheme.labelSmall),
+                    ],
+                  ],
+                ),
+              ),
+            ],
+          ),
+          if (action != null) ...[
+            const SizedBox(height: AppTheme.spacingMd),
+            ElevatedButton(
+              onPressed: _busy ? null : action.onPressed,
+              child: Text(action.label),
+            ),
+          ],
+        ],
+      ),
     );
   }
 
@@ -430,4 +674,18 @@ class _AdvisorHomeScreenState extends ConsumerState<AdvisorHomeScreen> {
       ),
     );
   }
+}
+
+/// The single action offered by the "now" card, when there is one.
+///
+/// A tiny value type rather than a pair of nullable `String?`/`VoidCallback?`
+/// parameters on [_AdvisorHomeScreenState._nowShell], because the two are only
+/// ever meaningful together: a label with no callback renders a button that
+/// does nothing, and a callback with no label renders one nobody can read.
+/// Making the pair indivisible removes both states from the type.
+class _NowAction {
+  final String label;
+  final VoidCallback onPressed;
+
+  const _NowAction({required this.label, required this.onPressed});
 }

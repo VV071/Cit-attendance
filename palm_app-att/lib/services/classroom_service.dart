@@ -59,6 +59,7 @@ class ClassroomService {
     String? floor,
     bool? isLab,
     int rssiTolerance = 12,
+    double? boundaryDb,
   }) async {
     if (aps.isEmpty) {
       throw ArgumentError('Refusing to save an empty fingerprint for $classroomId');
@@ -82,6 +83,24 @@ class ClassroomService {
       // nearly the same strength — set overlap alone cannot separate 301 from
       // 302. Stored per venue since labs and classrooms differ.
       'rssi_tolerance': rssiTolerance,
+      // MANUALLY SET ROOM BOUNDARY (optional).
+      //
+      // How far the dominant AP's signal may fall between the advisor's scan
+      // at session-open and a student's scan, in dB, before that student is
+      // judged to be outside the room. The server learns this from accepted
+      // attendance once a venue has enough samples; setting it here is the
+      // staff member walking to the edge of the room and saying "this far".
+      //
+      // `boundary_manual` is what stops the learner overwriting it later — see
+      // foldBoundarySample. Only written when a value is actually supplied, so
+      // re-saving a fingerprint without touching the boundary leaves an
+      // existing manual or learned value alone.
+      if (boundaryDb != null) ...{
+        'boundary_db': boundaryDb.clamp(
+            Classroom.boundaryMinDb, Classroom.boundaryMaxDb),
+        'boundary_manual': true,
+        'boundary_set_at': DateTime.now().toIso8601String(),
+      },
       'updated_at': DateTime.now().toIso8601String(),
     }, SetOptions(merge: true));
   }

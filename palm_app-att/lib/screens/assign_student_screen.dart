@@ -323,11 +323,80 @@ class _AssignStudentScreenState extends ConsumerState<AssignStudentScreen> {
                       ? AppTheme.successGreen
                       : (verified ? AppTheme.accentCyan : AppTheme.warningAmber),
                 )),
+                if (e.deviceBound)
+                  Text(
+                    'Registered device …${e.deviceBoundHint ?? '????'}',
+                    style: AppTheme.labelSmall,
+                  ),
               ],
             ),
+          ),
+          // Releasing the binding is the ONLY route back for a student who has
+          // changed or lost their phone — without it, enforcing one device per
+          // student is a permanent lockout. Kept next to the student it
+          // affects rather than behind a separate admin screen, because the
+          // advisor is already looking at their roster when the student tells
+          // them.
+          if (e.deviceBound)
+            IconButton(
+              tooltip: 'Release registered device',
+              icon: const Icon(Icons.phonelink_erase_outlined,
+                  size: 20, color: AppTheme.warningAmber),
+              onPressed: _busy ? null : () => _releaseDevice(e),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _releaseDevice(RosterEntry e) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: AppTheme.surfaceDark,
+        title: Text('Release device?', style: AppTheme.headlineMedium),
+        content: Text(
+          '${e.studentId} is registered to device …${e.deviceBoundHint ?? '????'}.\n\n'
+          'Releasing it lets them sign in and mark attendance from a new '
+          'phone. The next device they use becomes the registered one.\n\n'
+          'Only do this if you are satisfied the student has genuinely '
+          'changed phones — it is the one step that lets attendance be marked '
+          'from a different device.',
+          style: AppTheme.bodyMedium,
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.of(ctx).pop(false),
+              child: const Text('Cancel')),
+          ElevatedButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            style:
+                ElevatedButton.styleFrom(backgroundColor: AppTheme.warningAmber),
+            child: const Text('Release'),
           ),
         ],
       ),
     );
+    if (confirmed != true || !mounted) return;
+
+    setState(() => _busy = true);
+    try {
+      await ref.read(deviceBindingServiceProvider).release(e.studentId);
+      if (!mounted) return;
+      setState(() {
+        _message = 'Released ${e.studentId}\'s device. They can sign in on a '
+            'new phone now.';
+        _messageOk = true;
+      });
+      await _load();
+    } catch (err) {
+      if (!mounted) return;
+      setState(() {
+        _message = 'Could not release the device: $err';
+        _messageOk = false;
+      });
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
   }
 }

@@ -82,10 +82,15 @@ class _OpenPeriodScreenState extends ConsumerState<OpenPeriodScreen> {
 
   /// Campus-local date (Asia/Kolkata), matching the server's campusNow(). Only
   /// used to ask which periods are spent; every decision uses server time.
-  static String _todayIst() =>
-      DateTime.now().toUtc().add(const Duration(minutes: 330))
-          .toIso8601String()
-          .substring(0, 10);
+  static String _todayIst() => CampusClock.today();
+
+  /// Campus wall-clock, in minutes since midnight — the single instant every
+  /// row in the period list is judged against.
+  ///
+  /// Read once per build and passed down, rather than each tile reading the
+  /// clock for itself: a list drawn across a minute boundary would otherwise
+  /// be able to show one period still live and the next already started.
+  int get _nowMinutes => CampusClock.nowMinutes();
 
   static String _fmt(Duration d) {
     final m = d.inMinutes;
@@ -93,27 +98,61 @@ class _OpenPeriodScreenState extends ConsumerState<OpenPeriodScreen> {
     return '$m:${sec.toString().padLeft(2, '0')}';
   }
 
-  /// Drive a 1 Hz rebuild while a window is open, and stop as soon as it is
-  /// not — a permanently running timer on a screen with nothing to count would
-  /// just burn battery.
+  /// Keep the screen honest about the passage of time, at whichever cadence
+  /// the thing on screen actually needs.
+  ///
+  /// THE BUG THIS FIXES: the timer used to run only while a window was open,
+  /// and cancel itself the moment one was not. But every row in the period
+  /// list is drawn against the clock too — which period is live, what is
+  /// openable, "opens in 12 min". With no window open there was no timer, so
+  /// none of that ever changed: an advisor sitting on this screen at 08:59
+  /// still saw "Not yet" at 09:05, and the only way to discover the period had
+  /// started was to leave the screen and come back.
+  ///
+  /// So it always ticks now, but adapts: 1 Hz while a window is counting down
+  /// (the countdown shows seconds), and every 15 s otherwise, which is enough
+  /// to land inside the minute a period changes in without waking the screen
+  /// sixty times for a number that only moves once.
   void _startTicking() {
     _tick?.cancel();
-    if (_remaining == null) return;
-    _tick = Timer.periodic(const Duration(seconds: 1), (t) {
+    final live = _remaining != null;
+    final interval = live ? const Duration(seconds: 1) : const Duration(seconds: 15);
+    var wasLive = live;
+    var lastMinute = _nowMinutes;
+
+    _tick = Timer.periodic(interval, (t) {
       if (!mounted) {
         t.cancel();
         return;
       }
-      if (_remaining == null) {
-        t.cancel();
+      final nowLive = _remaining != null;
+
+      if (wasLive && !nowLive) {
         // The window just lapsed. Close it for real rather than only hiding
         // it: nothing else ever flips `status`, so an un-closed session keeps
         // being returned as "open" and blocks the next period from being
         // opened at all.
+        t.cancel();
         _autoCloseLapsed();
+        // Back to the slow cadence — the period list still needs to advance.
+        _startTicking();
         return;
       }
-      setState(() {});
+      if (!wasLive && nowLive) {
+        // A window opened under us (this screen opened it, or a reload found
+        // one). Step up to 1 Hz so the countdown reads correctly.
+        t.cancel();
+        _startTicking();
+        return;
+      }
+
+      // While a window is live the countdown moves every second. Otherwise
+      // only a minute boundary changes anything visible, so rebuild only then.
+      final minute = _nowMinutes;
+      if (nowLive || minute != lastMinute) {
+        lastMinute = minute;
+        setState(() {});
+      }
     });
   }
 
@@ -216,6 +255,8 @@ class _OpenPeriodScreenState extends ConsumerState<OpenPeriodScreen> {
             probeEmbedding: template,
             handSide: handSide,
             wifi: wifi.ok ? wifi.aps : const [],
+            captureGates:
+                (captured['gateStats'] as Map?)?.cast<String, dynamic>(),
           );
       if (!mounted) return;
       setState(() {
@@ -265,6 +306,8 @@ class _OpenPeriodScreenState extends ConsumerState<OpenPeriodScreen> {
             illumination:
                 (captured['illumination'] as Map?)?.cast<String, dynamic>(),
             pose: (captured['pose'] as Map?)?.cast<String, dynamic>(),
+            captureGates:
+                (captured['gateStats'] as Map?)?.cast<String, dynamic>(),
           );
       if (!mounted) return;
       // An under-spread enrolment is stored, never refused — a room that cannot
@@ -411,16 +454,58 @@ class _OpenPeriodScreenState extends ConsumerState<OpenPeriodScreen> {
     // can never be opened again until tomorrow.
     final spent = !isOpen && _usedPeriods.contains(p.no);
     final unresolved = p.venueId == null;
-    return GlassmorphicCard(
+
+    // ── Where this period sits on the clock ────────────────────────────────
+    //
+    // `openSession` refuses anything outside [start, end) — see the period
+    // time-frame gate there. Mirroring that judgement here is purely so the
+    // advisor can see WHICH period is theirs to open right now, instead of
+    // palm-verifying into a rejection. The server is still the authority; a
+    // phone with a wrong clock changes this display and nothing else.
+    final phase = p.phaseAt(_nowMinutes);
+    final openable = phase == PeriodPhase.live;
+    final startsIn = p.startsInFrom(_nowMinutes);
+    final periodLeft = p.remainingFrom(_nowMinutes);
+
+    // Everything that is not this hour's business is dimmed, so the one row
+    // that can be acted on is the one that stands out.
+    final dim = !openable && !isOpen;
+
+    return Container(
       margin: const EdgeInsets.only(bottom: AppTheme.spacingSm),
+      padding: const EdgeInsets.all(AppTheme.spacingMd),
+      decoration: BoxDecoration(
+        color: AppTheme.surfaceDark,
+        borderRadius: BorderRadius.circular(AppTheme.radiusLg),
+        border: Border.all(
+          color: isOpen
+              ? AppTheme.successGreen.withOpacity(0.5)
+              : (openable && !spent && !blockedByOther
+                  ? AppTheme.accentCyan.withOpacity(0.5)
+                  : AppTheme.border),
+        ),
+      ),
       child: Row(
         children: [
           Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text('P${p.no}  ${p.start}–${p.end}',
-                    style: AppTheme.headlineMedium.copyWith(fontSize: 15)),
+                Row(
+                  children: [
+                    Text('P${p.no}',
+                        style: AppTheme.dataMedium.copyWith(
+                            color: dim
+                                ? AppTheme.textHint
+                                : AppTheme.textPrimary)),
+                    const SizedBox(width: AppTheme.spacingSm),
+                    Text(
+                      p.timeRange.isEmpty ? 'no timing set' : p.timeRange,
+                      style: AppTheme.dataSmall.copyWith(
+                          color: dim ? AppTheme.textHint : AppTheme.textSecondary),
+                    ),
+                  ],
+                ),
                 const SizedBox(height: 2),
                 Text(
                   unresolved
@@ -428,8 +513,9 @@ class _OpenPeriodScreenState extends ConsumerState<OpenPeriodScreen> {
                       : '${p.venueName ?? p.venueId}'
                           '${p.subject != null ? ' · ${p.subject}' : ''}',
                   style: AppTheme.labelSmall.copyWith(
-                    color: unresolved ? Colors.orangeAccent : null,
+                    color: unresolved ? AppTheme.warningAmber : null,
                   ),
+                  overflow: TextOverflow.ellipsis,
                 ),
                 if (p.isOverride || p.isSubstitute)
                   Text(
@@ -437,11 +523,31 @@ class _OpenPeriodScreenState extends ConsumerState<OpenPeriodScreen> {
                       if (p.isOverride) 'moved',
                       if (p.isSubstitute) 'substitute',
                     ].join(' · '),
-                    style: AppTheme.labelSmall.copyWith(color: Colors.cyanAccent),
+                    style: AppTheme.labelSmall
+                        .copyWith(color: AppTheme.accentCyan),
                   ),
+                // Why this row cannot be acted on, when the clock is the
+                // reason. Without it a greyed-out "Open" is just an app that
+                // appears broken.
+                if (!openable && !isOpen && !spent) ...[
+                  const SizedBox(height: 2),
+                  Text(
+                    switch (phase) {
+                      PeriodPhase.upcoming => startsIn == null
+                          ? 'Not started yet'
+                          : 'Opens in ${_humanise(startsIn)}',
+                      PeriodPhase.over => 'Period is over',
+                      PeriodPhase.untimed =>
+                        'No start/end time set for this period',
+                      PeriodPhase.live => '',
+                    },
+                    style: AppTheme.labelSmall,
+                  ),
+                ],
               ],
             ),
           ),
+          const SizedBox(width: AppTheme.spacingSm),
           if (isOpen) ...[
             Column(
               crossAxisAlignment: CrossAxisAlignment.end,
@@ -450,9 +556,9 @@ class _OpenPeriodScreenState extends ConsumerState<OpenPeriodScreen> {
                   mainAxisSize: MainAxisSize.min,
                   children: [
                     const Icon(Icons.check_circle,
-                        color: Colors.greenAccent, size: 18),
+                        color: AppTheme.successGreen, size: 17),
                     const SizedBox(width: 6),
-                    Text(_fmt(left), style: AppTheme.bodyMedium),
+                    Text(_fmt(left), style: AppTheme.dataSmall),
                   ],
                 ),
                 TextButton(
@@ -463,7 +569,8 @@ class _OpenPeriodScreenState extends ConsumerState<OpenPeriodScreen> {
                   ),
                   onPressed: _busy ? null : _closeNow,
                   child: Text('Close now',
-                      style: AppTheme.labelSmall.copyWith(color: Colors.orangeAccent)),
+                      style: AppTheme.labelSmall
+                          .copyWith(color: AppTheme.warningAmber)),
                 ),
               ],
             ),
@@ -471,22 +578,53 @@ class _OpenPeriodScreenState extends ConsumerState<OpenPeriodScreen> {
             Row(
               mainAxisSize: MainAxisSize.min,
               children: [
-                Icon(Icons.task_alt, size: 18, color: AppTheme.textHint),
+                Icon(Icons.task_alt, size: 17, color: AppTheme.textHint),
                 const SizedBox(width: 6),
                 Text('Done', style: AppTheme.labelSmall),
               ],
             )
           else
-            TextButton(
-              onPressed: _busy || unresolved || blockedByOther
-                  ? null
-                  : () => _openPeriod(p),
-              child: Text(blockedByOther
-                  ? 'P${live!.periodNo} live'
-                  : (unresolved ? 'No venue' : 'Open')),
+            Column(
+              crossAxisAlignment: CrossAxisAlignment.end,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                TextButton(
+                  onPressed:
+                      _busy || unresolved || blockedByOther || !openable
+                          ? null
+                          : () => _openPeriod(p),
+                  child: Text(
+                    blockedByOther
+                        ? 'P${live!.periodNo} live'
+                        : unresolved
+                            ? 'No venue'
+                            : !openable
+                                ? (phase == PeriodPhase.upcoming
+                                    ? 'Not yet'
+                                    : 'Closed')
+                                : 'Open',
+                  ),
+                ),
+                // How much of the hour is left to open it in. An advisor
+                // opening at 08:44 gives students a window that runs past the
+                // end of the period, so knowing the period is nearly gone is
+                // part of deciding whether to open at all.
+                if (openable && periodLeft != null && periodLeft.inMinutes <= 10)
+                  Text('${periodLeft.inMinutes} min left',
+                      style: AppTheme.labelSmall
+                          .copyWith(color: AppTheme.warningAmber)),
+              ],
             ),
         ],
       ),
     );
+  }
+
+  /// "12 min" / "1 h 05 min" — for a wait an advisor is reading, not timing.
+  static String _humanise(Duration d) {
+    if (d.inMinutes < 60) return '${d.inMinutes} min';
+    final h = d.inHours;
+    final m = d.inMinutes % 60;
+    return m == 0 ? '$h h' : '$h h ${m.toString().padLeft(2, '0')} min';
   }
 }

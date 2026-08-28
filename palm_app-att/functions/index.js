@@ -725,18 +725,34 @@ export const submitAttendance = onCall(async (request) => {
       return reject("outside_session");
     }
 
-    // 3. Device binding — DELIBERATELY NOT ENFORCED IN THIS PILOT BUILD.
+    // 3. Device binding — ENFORCED. One registered handset per student.
     //
-    // `device_id` is still collected and written to the attendance record
-    // (useful pilot data: it shows whether one handset is submitting for many
-    // students), but it does NOT gate accept/reject. The active layers for
-    // this pilot are palm + Wi-Fi fingerprint + session window.
+    // This was deliberately relaxed for the pilot; it is on now. The binding
+    // is TRUST ON FIRST USE: the first device to mark attendance (or to call
+    // claimStudentDevice at sign-in) becomes the registered one, and it only
+    // moves when a staff member calls releaseStudentDevice.
     //
-    // This is a temporary, intentional relaxation for pilot simplicity — NOT
-    // an oversight. Re-enabling a bound-device check is a candidate before any
-    // wider rollout; if you do, note that `bound_device_id` is not
-    // student-writable (see firestore.rules) precisely so the binding cannot
-    // be reassigned from a handset.
+    // Why enforcing it matters here and not only at sign-in: the sign-in claim
+    // is a courtesy to the student, and a modified client can simply skip it.
+    // This check cannot be skipped, because it is the server deciding whether
+    // to write the attendance record.
+    //
+    // A submission with no device_id at all is refused rather than waved
+    // through. Treating "didn't tell us" as "allowed" would make the whole
+    // control opt-out from the client side, which is no control at all.
+    const { boundDeviceId: boundDevice } = deviceBindingOf(student);
+    const submittedDevice =
+      typeof device_id === "string" && device_id.trim() ? device_id.trim() : null;
+    if (!submittedDevice) return reject("device_not_bound");
+    if (boundDevice && boundDevice !== submittedDevice) {
+      return reject("device_not_bound");
+    }
+    // Unbound and this submission is about to succeed — bind it. Written
+    // inside the same transaction as the attendance record so a student can
+    // never end up marked present without the device that did it being
+    // recorded. `bound_device_id` is not student-writable in firestore.rules,
+    // so this function is the only thing that can set it.
+    const bindDeviceNow = !boundDevice;
 
     // 4. Duplicate — only a prior PRESENT mark blocks a resubmission. A
     // rejected attempt (wifi mismatch, palm below threshold, expired nonce,
@@ -926,6 +942,27 @@ export const submitAttendance = onCall(async (request) => {
           { merge: true }
         );
       }
+    }
+
+    // 8b. TRUST-ON-FIRST-USE binding.
+    //
+    // Only on a submission that is actually being marked present. Binding on a
+    // REJECTED attempt would let a wrong-room or failed-palm try from a
+    // borrowed handset permanently claim the student's binding — locking the
+    // real owner out on the strength of an attempt that was refused.
+    //
+    // Same transaction as the record below, so "marked present" and "which
+    // device did it" can never disagree.
+    if (bindDeviceNow && status === "present" && submittedDevice) {
+      tx.set(
+        db.doc(`students/${studentId}`),
+        {
+          bound_device_id: submittedDevice,
+          device_bound_at: new Date().toISOString(),
+          updated_at: new Date().toISOString(),
+        },
+        { merge: true }
+      );
     }
 
     // 9. Write the record with the full evidence trail (spec §8).
@@ -1154,7 +1191,18 @@ export const listSectionRoster = onCall(async (request) => {
     throw new HttpsError("permission-denied", `You don't advise section ${section}.`);
   }
 
-  const snap = await db.collection("students").where("section", "==", section).get();
+  // "F" and "CSE-F" name the same section, and BOTH spellings are in live
+  // student documents — the roster/seed paths wrote one, the §7 model the
+  // other. A plain equality on whichever string the advisor happens to hold
+  // therefore returned an EMPTY roster for half of them, which reads on screen
+  // as "no students in your section" rather than as a lookup that missed.
+  // staffOwnsSection already normalizes for the permission check above; the
+  // query has to do the same or the two disagree.
+  const sectionKeys = [...new Set([section, normalizeSectionId(section)])];
+  const snap = await db
+    .collection("students")
+    .where("section", "in", sectionKeys)
+    .get();
   const roster = await Promise.all(
     snap.docs.map(async (d) => {
       const s = d.data();
@@ -1186,6 +1234,18 @@ export const listSectionRoster = onCall(async (request) => {
           : (Array.isArray(s.embedding) && s.embedding.length === EMBEDDING_DIM ? 1 : 0),
         account_exists: accountExists,
         email_verified: verified,
+        // Device binding (§7): one registered handset per student. Surfaced
+        // so the advisor can see who is bound and release a student who has
+        // changed phones — without that, enforcing the binding would strand
+        // anyone whose device changed, with no route back.
+        //
+        // Only the last 4 characters. The advisor needs enough to confirm a
+        // student is quoting the same device, not the identifier itself.
+        device_bound: !!s.bound_device_id,
+        device_bound_hint: s.bound_device_id
+          ? String(s.bound_device_id).slice(-4)
+          : null,
+        device_bound_at: s.device_bound_at || null,
       };
     })
   );
@@ -1372,7 +1432,8 @@ export const listAdvisors = onCall(async (request) => {
 export const openSession = onCall(async (request) => {
   const { uid } = requireAuth(request);
   const p = request.data || {};
-  const { section_id: rawSectionId, period_no, hand_side, date: clientDate } = p;
+  const { section_id: rawSectionId, period_no, hand_side, date: clientDate,
+    capture_gates } = p;
   const probe_embedding = resolveEmbedding(p, "embedding_packed", "probe_embedding");
   // The advisor's OWN Wi-Fi scan, taken standing in the room at the moment
   // they palm-verify — this becomes the session's anchor (BUILD BRIEF Part 2)
@@ -1488,6 +1549,40 @@ export const openSession = onCall(async (request) => {
     throw new HttpsError("failed-precondition", "venue_not_fingerprinted");
   }
 
+  // What this period actually IS, for display. Read off the day plan — the
+  // same document the clients render — so the session and the timetable can
+  // never disagree about which subject was taken.
+  //
+  // WHY IT IS COPIED ONTO THE SESSION rather than looked up by each client:
+  // a student marking attendance is told "Period 3 is open", and a period
+  // number is not something anyone recognises without a timetable in front of
+  // them. Resolving it client-side would mean every student fetching a day
+  // plan just to name the class they are sitting in — and failing to name it
+  // at all whenever that fetch fails. Denormalising three display fields onto
+  // a document that is already being written is the cheaper, more robust
+  // answer.
+  //
+  // Best-effort by design: a missing day plan must never block opening a
+  // period, it only means the session carries no subject label.
+  let periodSubject = null;
+  let periodVenueName = null;
+  let periodStart = null;
+  let periodEnd = null;
+  try {
+    const planSnap = await db.doc(`day_plans/${sectionId}_${date}`).get();
+    const planned = planSnap.exists
+      ? (planSnap.data().periods || []).find((x) => Number(x.no) === Number(period_no))
+      : null;
+    if (planned) {
+      periodSubject = planned.subject ?? null;
+      periodVenueName = planned.venue_name ?? null;
+      periodStart = planned.start ?? null;
+      periodEnd = planned.end ?? null;
+    }
+  } catch (e) {
+    console.warn(`openSession: could not read day plan for subject: ${e}`);
+  }
+
   const windowMin = Number(template.student_window_minutes ?? 5);
   const now = Timestamp.now();
   const closesAt = Timestamp.fromMillis(now.toMillis() + windowMin * 60000);
@@ -1517,6 +1612,7 @@ export const openSession = onCall(async (request) => {
         date,
         resolved_venue_id: ex.resolved_venue_id ?? ex.classroom_id,
         venue_source: ex.venue_source ?? "timetable",
+        subject: ex.subject ?? null,
         closes_at_ms: ex.closes_at.toMillis(),
         window_minutes: windowMin,
         staff_palm_score: score,
@@ -1552,6 +1648,13 @@ export const openSession = onCall(async (request) => {
     closes_at: closesAt,
     status: "open",
     year: section.year,
+    // Display-only labels for this period — see the day-plan read above.
+    subject: periodSubject,
+    venue_name: periodVenueName,
+    period_start: periodStart,
+    period_end: periodEnd,
+    // How hard the advisor's own palm scan was to capture. Diagnostic only.
+    ...captureGateFields(capture_gates),
     // Self-calibrating room boundary anchor (BUILD BRIEF Part 2) — only set
     // when the advisor's client actually sent a scan; students are matched
     // against this in preference to the stale walk-around fingerprint.
@@ -1576,6 +1679,7 @@ export const openSession = onCall(async (request) => {
     date,
     resolved_venue_id: venue.venueId,
     venue_source: venue.source,
+    subject: periodSubject,
     closes_at_ms: closesAt.toMillis(),
     window_minutes: windowMin,
     staff_palm_score: score,
@@ -1821,8 +1925,8 @@ export const setScheduleTemplate = onCall(async (request) => {
 // gates, same model-version gate; only the destination document differs.
 export const enrollStaffPalm = onCall(async (request) => {
   const { uid } = requireAuth(request);
-  const { embedding, embeddings, hand_side, model_version, illumination, pose } =
-    request.data || {};
+  const { embedding, embeddings, hand_side, model_version, illumination, pose,
+    capture_gates } = request.data || {};
 
   if (!Array.isArray(embedding) || embedding.length !== 256) {
     throw new HttpsError("invalid-argument", "Embedding must be 256 floats.");
@@ -1874,6 +1978,11 @@ export const enrollStaffPalm = onCall(async (request) => {
       enrolled_at: new Date().toISOString(),
       enroll_illumination: illumination ?? null,
       enroll_pose: pose ?? null,
+      // How hard this enrolment was to capture. Staff scan on the same range
+      // of handsets students do, and an advisor who cannot enrol cannot open
+      // their own periods — so the same evidence is kept here as on a
+      // student's submission. Diagnostic only.
+      ...captureGateFields(capture_gates),
     },
     updated_at: new Date().toISOString(),
   }, { merge: true });
@@ -1883,4 +1992,132 @@ export const enrollStaffPalm = onCall(async (request) => {
     model_version: modelVersion,
     template_count: cleanTemplates.length || 1,
   };
+});
+
+// ── DEVICE BINDING: one phone per student ────────────────────────────────────
+//
+// The pilot deliberately collected `device_id` without enforcing it (see the
+// note in submitAttendance). Enforcement is now on, and it is split in two:
+//
+//   claimStudentDevice   — called at SIGN-IN. Decides whether this handset is
+//                          allowed to be the student's active device at all.
+//   the check in submit  — decides whether THIS submission came from it.
+//
+// Both are needed. The sign-in claim is what makes the rule comprehensible to
+// a student ("you're signed in somewhere else") instead of surfacing as an
+// unexplained attendance rejection twenty minutes later in a classroom. The
+// submit check is what actually makes it a security control, because a client
+// can always decline to call the claim.
+//
+// TRUST ON FIRST USE. The first handset to claim an unbound student wins, and
+// after that the binding only moves when a staff member releases it. The
+// alternative — letting a new sign-in silently steal the binding — would make
+// the control worthless: anyone who obtained a student's credentials could
+// take the binding, and the real student would be the one locked out with no
+// idea why.
+
+/** The bound-device fields, in the one shape every caller here should use. */
+function deviceBindingOf(student) {
+  return {
+    boundDeviceId: student?.bound_device_id ?? null,
+    boundAt: student?.device_bound_at ?? null,
+  };
+}
+
+// ── claimStudentDevice ───────────────────────────────────────────────────────
+// Called by the app right after sign-in, before a student reaches their home
+// screen. Never throws for the ordinary outcomes — the status is the answer,
+// so the client can explain rather than show an error.
+export const claimStudentDevice = onCall(async (request) => {
+  const { studentId } = requireAuth(request);
+  const { device_id } = request.data || {};
+  if (typeof device_id !== "string" || !device_id.trim()) {
+    throw new HttpsError("invalid-argument", "Missing device_id.");
+  }
+  const deviceId = device_id.trim();
+
+  const ref = db.doc(`students/${studentId}`);
+
+  return await db.runTransaction(async (tx) => {
+    const snap = await tx.get(ref);
+    // No roster document yet. Not an error: the student simply has not been
+    // added to a section, and they need to be able to reach the app to be
+    // told so. Nothing to bind to, so nothing is bound — the binding is
+    // created on their first successful attendance instead.
+    if (!snap.exists) return { status: "no_profile" };
+
+    const student = snap.data();
+    const { boundDeviceId, boundAt } = deviceBindingOf(student);
+
+    if (!boundDeviceId) {
+      tx.set(
+        ref,
+        {
+          bound_device_id: deviceId,
+          device_bound_at: new Date().toISOString(),
+          updated_at: new Date().toISOString(),
+        },
+        { merge: true }
+      );
+      return { status: "bound", device_id: deviceId };
+    }
+
+    if (boundDeviceId === deviceId) return { status: "ok", device_id: deviceId };
+
+    return {
+      status: "conflict",
+      // Enough for a student to read out to their advisor, who is looking at
+      // the same value on the roster; not enough to be useful to anyone else.
+      bound_device_hint: String(boundDeviceId).slice(-4),
+      device_bound_at: boundAt,
+    };
+  });
+});
+
+// ── releaseStudentDevice (staff) ─────────────────────────────────────────────
+// The escape hatch that makes the binding above safe to enforce. A student who
+// loses, breaks or replaces their phone is otherwise locked out permanently,
+// and a control with no recovery path gets switched off in week one.
+//
+// Staff-only, and scoped: an advisor may release a student in their own
+// section; coordinators and HODs may release anyone. Every release is stamped
+// with who did it, because "my attendance was marked from someone else's
+// phone" has to remain answerable after the fact.
+export const releaseStudentDevice = onCall(async (request) => {
+  const { uid, staff } = await requireStaff(request);
+  const { student_id } = request.data || {};
+  if (typeof student_id !== "string" || !student_id.trim()) {
+    throw new HttpsError("invalid-argument", "Missing student_id.");
+  }
+  const studentId = student_id.trim().toUpperCase();
+
+  const ref = db.doc(`students/${studentId}`);
+  const snap = await ref.get();
+  if (!snap.exists) throw new HttpsError("not-found", "Unknown student.");
+  const student = snap.data();
+
+  const privileged = staff.role === "coordinator" || staff.role === "hod";
+  if (!privileged && !staffOwnsSection(staff, student.section)) {
+    throw new HttpsError(
+      "permission-denied",
+      "You can only release devices for students in your own section."
+    );
+  }
+
+  const { boundDeviceId } = deviceBindingOf(student);
+  await ref.set(
+    {
+      bound_device_id: null,
+      device_bound_at: null,
+      // Audit trail. Deliberately a separate field from the binding itself, so
+      // clearing the binding cannot also clear the record of who cleared it.
+      device_released_by: uid,
+      device_released_at: new Date().toISOString(),
+      device_released_from: boundDeviceId ?? null,
+      updated_at: new Date().toISOString(),
+    },
+    { merge: true }
+  );
+
+  return { ok: true, released: boundDeviceId ?? null };
 });
