@@ -1,0 +1,25 @@
+rules_version = '2';
+
+// Clients only READ. Every write (money, templates, PINs, slices, terminals)
+// goes through Cloud Functions using the Admin SDK, which bypasses these rules.
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() { return request.auth != null; }
+    function me(uid) { return signedIn() && request.auth.uid == uid; }
+
+    match /users/{uid} { allow read: if me(uid); }
+    match /accounts/{id} { allow read: if signedIn() && resource.data.owner == request.auth.uid; }
+    match /ledger/{id} { allow read: if signedIn() && request.auth.uid in resource.data.parties; }
+    match /notifications/{id} { allow read: if signedIn() && resource.data.uid == request.auth.uid; }
+    match /merchants/{uid} { allow read: if me(uid); }
+    match /terminals/{id} { allow read: if signedIn() && resource.data.merchant_id == request.auth.uid; }
+    match /offline_txns/{id} {
+      allow read: if signedIn() && (resource.data.uid == request.auth.uid || resource.data.merchant_id == request.auth.uid);
+    }
+    match /config/limits { allow read: if signedIn(); }
+
+    // user_secrets, offline_slices, probe_hashes, payments, topup_orders,
+    // merchant_customers, match_attempts: server only.
+    match /{document=**} { allow read, write: if false; }
+  }
+}
