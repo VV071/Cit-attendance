@@ -22,7 +22,10 @@ const emulatorHost = String.fromEnvironment('EMULATOR_HOST', defaultValue: '10.0
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  await Firebase.initializeApp(options: DefaultFirebaseOptions.currentPlatform);
+  final options = DefaultFirebaseOptions.currentPlatform;
+  // A "demo-" project id can never reach a live backend, so emulator runs
+  // cannot touch the attendance app's data.
+  await Firebase.initializeApp(options: useEmulator ? options.copyWith(projectId: 'demo-palmpay') : options);
   final functions = FirebaseFunctions.instanceFor(region: 'asia-south1');
   if (useEmulator) {
     await FirebaseAuth.instance.useAuthEmulator(emulatorHost, 9199);

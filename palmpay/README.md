@@ -63,8 +63,15 @@ In the Auth emulator, phone OTP codes appear in the emulator UI at http://localh
 
 ## Going to a real Firebase project
 
-1. Create the project (Blaze plan, region `asia-south1`) and run `firebase use <id>`.
-2. `cd app && flutterfire configure --project=<id>` overwrites `lib/firebase_options.dart`.
+`lib/firebase_options.dart` points at the attendance app's project, `attcit-52e7d`. Emulator builds swap in `demo-palmpay`, and `.firebaserc` stays on `demo-palmpay` so a bare deploy cannot reach the live project.
+
+**Before deploying into the shared project:**
+- `firebase deploy --only firestore` replaces the rules of the database it targets. PalmPay uses the `(default)` database and the attendance app uses the one named `default`. Check in the console that these are two different databases; never publish `palmpay/firestore.rules` over the attendance rules.
+- Functions deploy under the `palmpay` codebase, so attendance functions are left alone. Check that no function names collide.
+- Auth users are shared between the two apps.
+
+1. Run commands with `--project attcit-52e7d` explicitly (region `asia-south1`, Blaze plan).
+2. Register real Android and iOS apps in the console and update the `appId`s.
 3. Razorpay test keys:
    - `firebase functions:secrets:set RAZORPAY_KEY_SECRET`
    - `firebase functions:secrets:set RAZORPAY_WEBHOOK_SECRET`

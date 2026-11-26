@@ -6,7 +6,7 @@
   "functions": [
     {
       "source": "functions",
-      "codebase": "default",
+      "codebase": "palmpay",
       "runtime": "nodejs20",
       "ignore": ["node_modules", ".git", "test", "firebase-debug.log", "firebase-debug.*.log"]
     }

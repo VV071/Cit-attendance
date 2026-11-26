@@ -6,7 +6,7 @@ plugins {
 
 android {
     namespace = "com.palmpay.palmpay"
-    compileSdk = flutter.compileSdkVersion
+    compileSdk = 37 // required by current plugins
     ndkVersion = flutter.ndkVersion
 
     compileOptions {
