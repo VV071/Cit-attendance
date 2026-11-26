@@ -1,14 +1,58 @@
 # Issue: genuine pairs lose ~0.2 cosine to ordinary nuisance factors
 
-**Status:** open — root cause not yet confirmed. Telemetry to diagnose it is now
-in place (§4.4); the offline measurement in Step 1 is the next action.
+**Status:** open — root cause not yet confirmed. Telemetry is in place (§4.4),
+and Steps 3 and 4 have SHIPPED as mitigations. **Step 1 (the offline
+cross-illumination measurement) is still the next action** and still the thing
+everything else depends on — the shipped work reduces the symptom, it does not
+explain it.
 **Filed:** 2026-08-16
-**Updated:** 2026-08-16 — illumination telemetry added and deployed
+**Updated:** 2026-08-28 — Steps 3 + 4 shipped (see "What has shipped" below)
 **Component:** palm model (v5) + enrollment/verification capture path
 **Severity:** high — causes silent false rejects for legitimate students
 **Scope note:** filed for illumination; a second factor (out-of-plane tilt) was
 then measured doing almost the same damage. Treat this as one issue — *the
 operating margin is too small for normal variation* — not two.
+
+---
+
+## 0. What has shipped since this was filed
+
+Read §6 for the original plan; this is where each step actually stands.
+
+| step | status | where |
+|---|---|---|
+| 1 — offline cross-illumination measurement | **NOT DONE — still the blocker** | model owner |
+| 2 — illumination telemetry | done 2026-08-16 | §4.4 |
+| 3 — enroll across illumination | **SHIPPED** | `_lightVariantFor` / `_lightHint` / `kMinLumaSpread` in `capture_controller.dart` |
+| 4 — multi-template enrolment | **SHIPPED** | `embeddings[]`; `loadTemplates` + `scoreAgainstTemplates` in `functions/index.js` |
+| 5 — refuse mismatched lighting | not done, correctly blocked on Step 1 | — |
+
+**Step 4, measured offline** on 144 real crops / 18 participants at threshold
+0.5508: 1 template → genuine 0.614, FRR 28.7 %; 2 → 0.680, 23.6 %; 3 → 0.724,
+**11.1 %**. FAR stayed at 0.00 % throughout. Staff (`staff/{uid}.palm`) go
+through the same `max()` path — they were left on a single-vector comparison
+for a while, which gave the people who unblock a whole class the worst
+false-reject rate in the system.
+
+**Step 3 is what makes Step 4 real, and it is the part that can silently fail.**
+Four passes captured back-to-back in one spot are four near-identical vectors
+and buy nothing. So the lighting prompt is *verified* against measured
+accepted-frame luma (≥12 luma from the pass-1 baseline, 25 s grace, then it
+proceeds anyway and flags `template_spread_ok: false`). Field evidence for why:
+four templates spanning **6.96 luma**, same palm scoring 0.82 in the enrolment
+spot and **0.32** twenty-one luma away.
+
+**What has NOT changed.** The operating margin is still 0.077. Out-of-plane
+tilt is still uncorrected. Mean luma is still a weak instrument (§1d: the worst
+observed failure had a luma delta of 0.3 out of 99). Multi-template enrolment
+buys headroom; it does not make the margin adequate, and it cannot substitute
+for the Step 1 re-derivation.
+
+**Adaptive template addition** (`functions/adaptive.js`) exists but is **off**
+(`config/model.adaptive_templates_enabled`, default false). It would let
+already-enrolled students accumulate lighting coverage by using the system.
+Turning it on before Step 1 would be adding an unmeasured template-poisoning
+surface to an unmeasured problem.
 
 ---
 
@@ -52,6 +96,9 @@ so the two factors are entangled in this observation.)
 ### 1d. BENCH DATA, 2026-08-16 — 26 controlled runs, one subject
 
 Measured with the in-app test bench (`/palm-lab`), one template, 26 verifies.
+**The bench has since been removed** — the route and `docs/lab-data` are gone.
+Reproducing this needs it rebuilt, or the equivalent run against the
+`probe_vs_enroll_*` fields on live attendance records (§4.4).
 This supersedes the one-off observations in §1 and §1b as the primary evidence.
 
 **Baseline noise (condition identical to template, n=4):**
@@ -372,7 +419,7 @@ Also worth checking whether high `luma_std` on either side correlates with low
 scores — that would mean the lighting moved *during* capture, making the template
 an average across conditions rather than a record of one.
 
-### Step 3 — Enroll across illumination, not just pose
+### Step 3 — Enroll across illumination, not just pose — SHIPPED 2026-08-28
 
 The enrollment pass structure already exists and already verifies that the student
 complied with a per-pass instruction (`_poseVariantFor`, `_poseHint` in
@@ -384,7 +431,7 @@ measured mean luma the way pose conformance is verified today.
 This widens the template's illumination coverage using machinery that is already
 built and tested.
 
-### Step 4 — Consider multi-template enrollment (larger change)
+### Step 4 — Consider multi-template enrollment (larger change) — SHIPPED 2026-08-28
 
 Standard biometric practice: store N templates per identity (one per condition)
 and score `max(cosine(probe, tᵢ))`. Directly addresses condition mismatch without
@@ -430,8 +477,10 @@ Project: `attcit-52e7d`, region `asia-south1`
 | `lib/services/hand_detector.dart` | landmarks, v5 rotation-aligned ROI, containment gate |
 | `lib/services/preprocessing.dart` | camera planes → 224×224 NCHW tensor (fused fast path + reference) |
 | `lib/services/capture_controller.dart` | capture loop, quality/liveness/pose gates, multi-pass averaging |
-| `lib/services/quality_gate.dart` | brightness/blowout/sharpness gates, exposure targets |
-| `lib/screens/capture_screen.dart` | camera setup, exposure normalisation controller |
+| `lib/services/quality_gate.dart` | brightness/blowout/sharpness/centering gates — and the standing note on why the app does NOT drive exposure or the torch |
+| `lib/services/liveness_detector.dart` | motion / texture / moiré / embedding-variance layers |
+| `lib/screens/capture_screen.dart` | camera setup. NOTE: the exposure-normalisation controller referenced in earlier revisions was removed — see §4.3 |
+| `functions/adaptive.js` | adaptive template addition (OFF by default) |
 | `functions/index.js` | `submitAttendance` — the only place a verdict is made |
 | `test/palm_roi_test.dart` | 19 tests pinning ROI geometry + containment |
 | `test/preprocessing_equivalence_test.dart` | 21 tests pinning fast path == reference |

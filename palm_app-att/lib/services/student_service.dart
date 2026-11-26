@@ -9,6 +9,41 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/student_profile.dart';
 
+/// The enrolment was written to this phone but did NOT reach Firestore.
+///
+/// Worth its own type because the consequence is specific and severe: palm
+/// verification happens on the SERVER, against the document in Firestore. A
+/// template that only exists on the handset cannot match anything, so a
+/// student in this state will be refused at the classroom door no matter how
+/// good their scan is — and, before this was surfaced, with no indication that
+/// anything had gone wrong.
+class ProfileSyncException implements Exception {
+  final Object cause;
+  const ProfileSyncException(this.cause);
+
+  /// True when the write was actively REFUSED rather than merely undelivered.
+  ///
+  /// A refusal will not fix itself by retrying on a better connection — it
+  /// means the document the client assembled is one the security rules will
+  /// not accept — so the two need different advice.
+  bool get isPermissionDenied {
+    final c = cause;
+    if (c is FirebaseException) return c.code == 'permission-denied';
+    return c.toString().toLowerCase().contains('permission-denied');
+  }
+
+  String get message => isPermissionDenied
+      ? 'The server refused to store your enrolment. This is a configuration '
+          'problem, not something you can fix by trying again — please tell '
+          'your advisor.'
+      : 'Your enrolment was saved on this phone but has not reached the '
+          'server yet. Attendance is checked on the server, so it will not '
+          'work until this syncs. Reconnect and retry.';
+
+  @override
+  String toString() => 'ProfileSyncException($cause)';
+}
+
 /// Local-first persistence for the single `students/{student_id}` profile
 /// document (unified spec §8). One document per student — enrollment stores the
 /// palm template, the enrolled hand side, roster fields, and the device
@@ -41,6 +76,34 @@ class StudentService {
   }
 
   // ── Save (local-first) ──────────────────────────────────────────────────
+
+  /// Persist the profile locally, then push it to Firestore.
+  ///
+  /// THROWS [ProfileSyncException] if the push does not land.
+  ///
+  /// ── Why this awaits, when "local-first" says it should not ──────────────
+  ///
+  /// It used to fire the Firestore write and return immediately, routing any
+  /// failure into a `debugPrint` — which release builds strip. That is the
+  /// single defect behind both halves of "the embedding sync is not working":
+  ///
+  ///   1. Enrolment reported SUCCESS whether or not the server ever received
+  ///      the template. The student saw a tick and a confetti animation.
+  ///   2. The local copy stayed `synced: false`, and [getProfile] prefers an
+  ///      unsynced local profile over the server's — so the enrolling phone
+  ///      went on showing "enrolled" for ever while the server had nothing, or
+  ///      still had the PREVIOUS enrolment.
+  ///
+  /// From there both reported symptoms follow directly. A second device reads
+  /// the server and disagrees with the first. And attendance — which is scored
+  /// SERVER-SIDE, against whatever the server actually holds — gets compared
+  /// to a stale template: comfortably above an impostor, comfortably below the
+  /// threshold. A genuine palm at 0.459 against an impostor at 0.08 is exactly
+  /// the shape of "right person, wrong template".
+  ///
+  /// Local-first is still honoured: the local write happens FIRST and is kept
+  /// even when the push fails, so nothing is lost and [syncPending] can retry.
+  /// What changes is that the caller is told, instead of being lied to.
   Future<void> saveProfile(StudentProfile profile) async {
     await _clearPendingDelete(profile.studentId);
 
@@ -51,15 +114,57 @@ class StudentService {
 
     await _saveLocal(toSave);
 
-    _doc(toSave.docId)
-        .set(toSave.toFirestore(), SetOptions(merge: true))
-        .timeout(_networkTimeout)
-        .then((_) {
-      _saveLocal(toSave.copyWith(synced: true));
-      debugPrint('[StudentService] synced ${toSave.docId}');
-    }).catchError((e) {
-      debugPrint('[StudentService] sync deferred: $e');
-    });
+    try {
+      await _pushAndVerify(toSave);
+    } catch (e) {
+      debugPrint('[StudentService] sync FAILED for ${toSave.docId}: $e');
+      throw ProfileSyncException(e);
+    }
+    await _saveLocal(toSave.copyWith(synced: true));
+    debugPrint('[StudentService] synced ${toSave.docId} '
+        '(${toSave.templates.length} templates)');
+  }
+
+  /// Write the profile to Firestore and CONFIRM the biometric actually landed.
+  ///
+  /// ── Why the read-back ───────────────────────────────────────────────────
+  ///
+  /// A write that returns without throwing is not the same as an enrolment
+  /// that is usable. The document the server ends up holding is what every
+  /// future verification is scored against, and it is assembled by MERGING
+  /// this payload into whatever was already there — so the only way to know
+  /// the student is really enrolled is to look.
+  ///
+  /// It catches the failure that is otherwise completely silent: the biometric
+  /// arriving in a shape the server will not score. Verification prefers the
+  /// multi-template `embeddings` array and falls back to the single averaged
+  /// `embedding`; if the array is missing, every future scan is compared
+  /// against one blurred vector instead of four. That costs roughly the entire
+  /// margin between a genuine match and a rejection — and it presents to the
+  /// student as a low score on a perfectly good palm.
+  ///
+  /// Cheap: one small read, once, at the end of enrolment.
+  Future<void> _pushAndVerify(StudentProfile profile) async {
+    await _doc(profile.docId)
+        .set(profile.toFirestore(), SetOptions(merge: true))
+        .timeout(_networkTimeout);
+
+    final check = await _doc(profile.docId)
+        .get(const GetOptions(source: Source.server))
+        .timeout(_networkTimeout);
+    final stored = check.data();
+    if (stored == null) {
+      throw StateError('the enrolment document was not created');
+    }
+    final storedTemplates = (stored['embeddings'] as List?)?.length ?? 0;
+    final storedLegacy = (stored['embedding'] as List?)?.length ?? 0;
+    final expected = profile.templates.length;
+    if (expected > 0 && storedTemplates != expected) {
+      throw StateError('stored $storedTemplates of $expected palm templates');
+    }
+    if (expected == 0 && storedLegacy != 256) {
+      throw StateError('the palm template did not store correctly');
+    }
   }
 
   // ── Delete (DPDP §10 — one tap, optimistic) ─────────────────────────────
@@ -90,7 +195,27 @@ class StudentService {
   /// no stale embedding lingers in the document.
   Future<void> _clearBiometricsRemote(String studentId) {
     return _doc(studentId).update({
+      // BOTH shapes, or the erasure is a lie.
+      //
+      // This used to delete only the legacy single `embedding`. The
+      // multi-template `embeddings` array — which is what the server actually
+      // scores against, in preference to the legacy field — survived
+      // untouched. So "delete my palm" left the biometric on the server and
+      // still verifiable, which is a DPDP problem in its own right, and it
+      // also left a re-enrolment merging into a document that still carried
+      // the old templates.
+      //
+      // firestore.rules already anticipated this: `isBiometricErasure` demands
+      // that NEITHER 'embedding' nor 'embeddings' is present in the resulting
+      // document. Deleting only one meant the erasure write was itself
+      // rejected — permission-denied — and then retried for ever by the
+      // pending-delete queue, silently.
       'embedding': FieldValue.delete(),
+      'embeddings': FieldValue.delete(),
+      'embedding_count': FieldValue.delete(),
+      'template_spread_ok': FieldValue.delete(),
+      'enroll_illumination': FieldValue.delete(),
+      'enroll_pose': FieldValue.delete(),
       'hand_side': FieldValue.delete(),
       'model_version': FieldValue.delete(),
       'consent': false,
@@ -163,17 +288,25 @@ class StudentService {
     }
   }
 
+  /// Retry anything still queued. Safe to call often; does nothing when there
+  /// is nothing pending.
+  ///
+  /// Uses the SAME write-and-verify path as [saveProfile], so a retry is held
+  /// to the same standard as the original attempt. Marking a profile synced
+  /// here on the strength of a bare `set()` would recreate exactly the bug
+  /// this class of check exists to close: the phone believing an enrolment is
+  /// on the server when the server cannot score it.
   Future<int> syncPending() async {
     var done = await _processPendingDelete();
     final local = _localProfile();
     if (local != null && !local.synced) {
       try {
-        await _doc(local.docId)
-            .set(local.toFirestore(), SetOptions(merge: true))
-            .timeout(_networkTimeout);
+        await _pushAndVerify(local);
         await _saveLocal(local.copyWith(synced: true));
         done++;
-      } catch (_) {/* retry next time */}
+      } catch (e) {
+        debugPrint('[StudentService] retry for ${local.docId} failed: $e');
+      }
     }
     return done;
   }

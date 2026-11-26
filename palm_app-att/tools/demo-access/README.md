@@ -1,16 +1,25 @@
-# Staff demo access — open and close
+# Staff demo access — OBSOLETE, kept for history
 
-Opening the attendance flow for a demo takes **two locks**. Both must be closed
-again afterwards.
-
-| # | Lock | Where | Effect if left open |
-|---|---|---|---|
-| 1 | `AppMode.staffDemoOpen` | `lib/config/app_mode.dart` (client) | Enrollment + attendance screens reachable by anyone |
-| 2 | `config/pilot.sections` | production Firestore (server) | `submitAttendance` accepts the demo sections indefinitely |
-
-Opening only #1 demos nothing — every submission still bounces with
-`section_not_in_pilot`. Opening only #2 changes nothing visible — the screens
-are still gated.
+> ## ⚠️ Neither lock this tool operates exists any more.
+>
+> - **`lib/config/app_mode.dart` is gone.** There is no `AppMode.staffDemoOpen`
+>   flag and no red DEMO MODE banner. The enrollment and attendance screens are
+>   reachable by any signed-in student; the gate is the server, not the client.
+> - **`config/pilot.sections` is dead data.** `submitAttendance` no longer
+>   reads it and `section_not_in_pilot` is a retired `decision_reason`. Which
+>   sections are live is decided entirely by what a coordinator/advisor has
+>   assigned; a student with no section is rejected `section_not_assigned`.
+>
+> So `node demo.js --open` writes a document nothing reads, and `--close`
+> restores it. **The script has no effect on who can mark attendance.**
+>
+> **To open a demo now:** assign the demo section to the students and an
+> advisor (roster screen / `assignStudent`), and for year 3 have an authorised
+> staff member open the period. To close it, unassign. That is the whole
+> mechanism — there is no separate demo switch, by design.
+>
+> The rest of this file describes the removed mechanism. Read it as history, or
+> delete this directory along with `demo.js` and `package.json`.
 
 ---
 
@@ -71,14 +80,16 @@ The script exists mainly so step 2 cannot be skipped.
 
 ## Why the app shows a red banner during the demo
 
-While `staffDemoOpen` is true, every screen carries a red
+(Historical.) While `staffDemoOpen` was true, every screen carried a red
 `DEMO MODE · recognition pipeline demonstration — not a secure system
 (~14% false accepts)` bar.
 
 It is deliberately unmissable, for two reasons:
 
-- **Honesty.** The v4 model lets the wrong person through roughly one time in
-  seven. Presenting that as working attendance security would misrepresent it.
+- **Honesty.** The v4 model let the wrong person through roughly one time in
+  seven. (v5's held-out FAR is far lower — its problem is the opposite, a ~42%
+  false-REJECT rate; see `issue.md`.) Presenting either as working attendance
+  security would misrepresent it.
   The framing stays on screen rather than being said once in an intro.
 - **It is the real revert mechanism.** A code comment does not stop a temporary
   flag surviving a term. A red bar that whoever next opens the app cannot avoid

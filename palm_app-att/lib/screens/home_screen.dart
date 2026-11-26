@@ -285,6 +285,26 @@ class HomeScreen extends ConsumerWidget {
           ),
         ).animate().fadeIn(delay: 250.ms),
 
+        // An enrolment that is only on this phone is not an enrolment.
+        //
+        // Palm verification is a SERVER-side comparison against the Firestore
+        // document, so a template stuck in the local cache cannot be matched
+        // by anything. Worse, if an EARLIER enrolment did reach the server,
+        // the student is not refused outright — they are scored against the
+        // old template and told their palm did not match closely enough.
+        //
+        // The badge above already said "Pending", which reads as a background
+        // detail. It is not: it is the difference between being able to mark
+        // attendance and not.
+        if (!profile.synced) ...[
+          const SizedBox(height: AppTheme.spacingSm),
+          _warningBanner(
+            'This enrolment has not reached the server yet, so attendance '
+            'will not work and other devices will not see it. Reconnect, then '
+            'open Mark attendance to finish the upload — or re-enrol.',
+          ),
+        ],
+
         const SizedBox(height: AppTheme.spacingMd),
 
         Row(
@@ -325,7 +345,10 @@ class HomeScreen extends ConsumerWidget {
             Icon(synced ? Icons.cloud_done : Icons.cloud_upload_outlined,
                 size: 12, color: synced ? AppTheme.successGreen : AppTheme.warningAmber),
             const SizedBox(width: 4),
-            Text(synced ? 'Synced' : 'Pending',
+            // "Not on server", not "Pending". Pending sounds like something
+            // that will resolve itself; this will not, and it stops attendance
+            // working until it does.
+            Text(synced ? 'Synced' : 'Not on server',
                 style: AppTheme.labelSmall.copyWith(
                     color: synced ? AppTheme.successGreen : AppTheme.warningAmber)),
           ],

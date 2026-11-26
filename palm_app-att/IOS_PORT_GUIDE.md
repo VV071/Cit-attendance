@@ -12,9 +12,15 @@ narrower and listed in §4.
 A single, live palm-biometric attendance app: students enroll their palm once,
 then scan it daily to mark attendance. Verification is server-side, 1:1 (not a
 gallery search) — the phone sends evidence (palm embedding, Wi-Fi scan, GPS,
-device id) to a Cloud Function, which fetches *that one student's* stored
-template, runs one cosine comparison, and returns a verdict. The phone never
-decides.
+device id) to a Cloud Function, which loads *that one student's* stored
+templates, takes the best cosine among them, and returns a verdict. The phone
+never decides.
+
+Enrolment stores several templates per student (four capture passes under
+deliberately varied lighting and pose), and the model is `palm_256_l2_fp32_v5`
+with a rotation-aligned ROI crop — none of which is platform-specific, but see
+`README.md` §3 before touching `preprocessing.dart` or `hand_detector.dart`:
+the crop must reproduce the training spec exactly on every platform.
 
 There is no on/off gate anymore and no separate data-collector module — both
 existed at an earlier point in this project's history but have since been
@@ -26,7 +32,11 @@ supporting signal, not proof of room-level presence (see `README.md` §"What
 Wi-Fi verification actually proves").
 
 Manual marking by the session opener remains the backstop. Device binding
-(`DeviceService`, §4) is implemented but **not enforced** yet.
+(`DeviceService`) **is enforced** — one registered handset per student, bound
+on the first accepted mark, released only by staff. On iOS the id comes from
+`identifierForVendor`, which **changes when the last app from that vendor is
+uninstalled**; a reinstall therefore looks like a new handset and needs a staff
+`releaseStudentDevice`. Worth deciding deliberately before an iOS pilot.
 
 ---
 
@@ -201,6 +211,11 @@ lib/
     session_service.dart            staff-opened, time-boxed attendance window
     attendance_service.dart         submits evidence to submitAttendance()
     timetable_service.dart          year-gated venue/timetable resolution
+    capture_controller.dart         the capture loop (quality → hand → liveness → embed)
+    quality_gate.dart               per-frame gates; reads the luma plane
+    liveness_detector.dart          motion / texture / moiré / embedding variance
+    luma_view.dart                  stride-aware luma access — the reason the
+                                    above work on padded-row devices
 
 ios/
   Runner/Info.plist                 needs NSLocationWhenInUseUsageDescription (§4.3)

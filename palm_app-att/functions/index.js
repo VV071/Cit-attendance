@@ -534,6 +534,17 @@ export const submitAttendance = onCall(async (request) => {
         palm_score: evScore,
         palm_threshold_used: threshold,
         wifi_match_count: evMatched.length,
+        // How many stored templates the probe was actually compared against.
+        //
+        // Reported so a low score is diagnosable from the phone instead of
+        // needing a console. A genuine palm scoring ~0.45 against ONE template
+        // means the multi-template enrolment never reached the server and the
+        // comparison fell back to the blurred average (or to a stale earlier
+        // enrolment) — a sync fault, not a hand fault. The same score against
+        // four templates is a real condition gap. Nothing else visible to the
+        // student tells those two apart.
+        template_count: evTemplateCount,
+        matched_template_index: evMatchedIndex,
       };
     }
 
@@ -1014,6 +1025,9 @@ export const submitAttendance = onCall(async (request) => {
       palm_score: score,
       palm_threshold_used: threshold,
       wifi_match_count: matched.length,
+      // See the note on the rejection path above.
+      template_count: evTemplateCount,
+      matched_template_index: evMatchedIndex,
     };
   });
 

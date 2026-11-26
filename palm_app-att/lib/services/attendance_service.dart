@@ -141,12 +141,27 @@ class AttendanceDecision {
   final double? palmScore;
   final int? wifiMatchCount;
 
+  /// How many stored templates the probe was compared against, and which one
+  /// won.
+  ///
+  /// The single most useful number when a genuine palm scores low. Multi-
+  /// template enrolment stores one vector per capture pass and the server
+  /// takes max() over them; a count of 1 therefore means the array never
+  /// reached the server and the comparison fell back to the blurred average —
+  /// or to an older enrolment entirely. That is a SYNC fault presenting as a
+  /// palm fault, and without this the two are indistinguishable from the
+  /// phone.
+  final int? templateCount;
+  final int? matchedTemplateIndex;
+
   const AttendanceDecision({
     required this.status,
     required this.reason,
     this.attendanceId,
     this.palmScore,
     this.wifiMatchCount,
+    this.templateCount,
+    this.matchedTemplateIndex,
   });
 
   bool get isPresent => status == 'present';
@@ -157,6 +172,8 @@ class AttendanceDecision {
         attendanceId: m['attendance_id'] as String?,
         palmScore: (m['palm_score'] as num?)?.toDouble(),
         wifiMatchCount: (m['wifi_match_count'] as num?)?.toInt(),
+        templateCount: (m['template_count'] as num?)?.toInt(),
+        matchedTemplateIndex: (m['matched_template_index'] as num?)?.toInt(),
       );
 
   /// UI message per reason (matches AttendanceRecord.reasonMessage).
@@ -165,8 +182,16 @@ class AttendanceDecision {
         'outside_session' => 'Attendance is not open for your section right now.',
         'wifi_mismatch' =>
           "You don't appear to be in the classroom. Move inside and try again.",
-        'palm_below_threshold' =>
-          "Palm didn't match your enrolled template closely enough.",
+        'palm_below_threshold' => templateCount == 1
+            // Enrolment stores one template per capture pass — four, normally.
+            // Exactly one means the multi-template array is not on the server,
+            // so this probe was scored against a single blurred average or an
+            // older enrolment. Re-enrolling is the fix, and saying so beats
+            // telling the student to hold their hand differently.
+            ? "Palm didn't match closely enough — and only one stored template "
+                "was available to compare against, which usually means your "
+                "last enrolment did not finish uploading. Please enrol again."
+            : "Palm didn't match your enrolled template closely enough.",
         'hand_side_mismatch' => 'Wrong hand — you enrolled the other palm.',
         'device_not_bound' => 'This device is not the one registered to your account.',
         'duplicate' => 'You have already been marked for this session.',

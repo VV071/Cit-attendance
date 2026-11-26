@@ -12,6 +12,7 @@ import '../providers/providers.dart';
 import '../models/palm_template.dart';
 import '../services/capture_controller.dart' show PassTemplate;
 import '../services/hand_detector.dart';
+import '../services/student_service.dart' show ProfileSyncException;
 import '../widgets/particle_background.dart';
 
 /// Success screen shown after palm capture completes.
@@ -155,6 +156,20 @@ class _EnrollmentSuccessScreenState
 
       // Invalidate profile cache
       ref.invalidate(studentProfileProvider);
+    } on ProfileSyncException catch (e) {
+      // The template is on this phone but not on the server.
+      //
+      // This MUST NOT show as success. Palm verification runs server-side
+      // against the Firestore document, so an enrolment that never landed is
+      // an enrolment that does not exist — the student would be refused at the
+      // classroom door with a good scan and no explanation, and a second
+      // device would disagree with this one about whether they are enrolled at
+      // all. Both were reported from the field before this was surfaced.
+      if (!mounted) return;
+      setState(() {
+        _saving = false;
+        _error = e.message;
+      });
     } catch (e) {
       if (!mounted) return;
       setState(() {

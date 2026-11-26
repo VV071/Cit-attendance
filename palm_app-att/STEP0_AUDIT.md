@@ -12,6 +12,29 @@ do not match the live project, and one of them trips the brief's own
 
 ---
 
+> ## ℹ️ HISTORICAL SNAPSHOT — read for the reasoning, not the current state
+>
+> This is a point-in-time audit from **2026-08-16**. It was acted on: the
+> year-3 gate it argued for was built and shipped. Where it and
+> [`README.md`](README.md) disagree, **the README is current**.
+>
+> What has changed since:
+>
+> - **The year-3 gate exists.** `sections/{id}.year == 3` now gates timetable /
+>   venue resolution / period-based `openSession`. §B's "not implementable
+>   today" was resolved by creating the `sections` collection.
+> - **The `config/pilot.sections` allowlist is gone.** Assignment by a
+>   coordinator/advisor is the gate; `section_not_in_pilot` is retired and
+>   `section_not_assigned` replaces it.
+> - **Device binding is enforced**, with a staff-side release path.
+> - **The model is v5**, not v4 — different embedding space, threshold 0.5508,
+>   multi-template enrolment. Any score or threshold quoted below is v4-era.
+>
+> §C (the two disjoint student schemas) and §E (blast radius) are the parts
+> still worth reading in full — nothing has consolidated those two schemas.
+
+---
+
 ## A. BLOCKER 1 — the "8,000+ students, live college-wide" premise
 
 The brief's risk framing, and most of its hard constraints, rest on:

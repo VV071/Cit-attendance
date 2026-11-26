@@ -60,7 +60,9 @@ class _AttendanceScreenState extends ConsumerState<AttendanceScreen> {
       // set" even though Firestore already has it. Same fix as
       // AdvisorHomeScreen._load() for staffProfileProvider.
       ref.invalidate(studentProfileProvider);
-      final profile = await ref.read(studentProfileProvider.future);
+      // Not final: the unsynced-enrolment branch below re-reads it after
+      // forcing the pending upload through.
+      var profile = await ref.read(studentProfileProvider.future);
       // A template from an older model is unusable — the server would reject
       // it with model_version_mismatch — so route to re-enrollment here rather
       // than letting the student scan and fail at the classroom door.
@@ -72,6 +74,41 @@ class _AttendanceScreenState extends ConsumerState<AttendanceScreen> {
           _staleModel = profile != null && profile.isEnrolled;
         });
         return;
+      }
+
+      // ── The enrolment has to be ON THE SERVER, not just on this phone ────
+      //
+      // Verification is a server-side cosine against the Firestore document.
+      // A template that only exists in this handset's local cache cannot be
+      // compared to anything, so scanning here is guaranteed to fail — either
+      // as "not enrolled", or, worse, as a low score against whatever OLDER
+      // template the server still holds.
+      //
+      // That second case is what a genuine palm scoring 0.459 against an
+      // impostor's 0.08 actually means: the right person, matched against the
+      // wrong template. Sending the student to the camera in this state
+      // produces exactly that, and tells them their hand is the problem.
+      if (!profile.synced) {
+        setState(() => _statusLine = 'Finishing your enrolment upload…');
+        final svc = await ref.read(studentServiceProvider.future);
+        await svc.syncPending();
+        if (!mounted) return;
+        ref.invalidate(studentProfileProvider);
+        final rechecked = await ref.read(studentProfileProvider.future);
+        if (!mounted) return;
+        if (rechecked == null || !rechecked.synced) {
+          setState(() {
+            _step = _Step.error;
+            _errorMsg =
+                'Your palm enrolment is saved on this phone but has not '
+                'reached the server yet, and attendance is checked on the '
+                'server. Connect to a network and try again — if it keeps '
+                'failing, re-enrol, and tell your advisor if that does not '
+                'help either.';
+          });
+          return;
+        }
+        profile = rechecked;
       }
       _profile = profile;
 
@@ -363,8 +400,19 @@ class _AttendanceScreenState extends ConsumerState<AttendanceScreen> {
           Text(d.message, style: AppTheme.bodyMedium, textAlign: TextAlign.center),
           if (d.palmScore != null) ...[
             const SizedBox(height: AppTheme.spacingSm),
-            Text('Palm match: ${d.palmScore!.toStringAsFixed(3)}',
-                style: AppTheme.bodySmall),
+            Text(
+              // The template count belongs NEXT TO the score, not buried in a
+              // server log. "0.459" alone is unactionable; "0.459 vs 1
+              // template" says the enrolment never uploaded, and "0.459 vs 4"
+              // says it is a real condition gap. Same number, opposite fix.
+              d.templateCount == null
+                  ? 'Palm match: ${d.palmScore!.toStringAsFixed(3)}'
+                  : 'Palm match: ${d.palmScore!.toStringAsFixed(3)} '
+                      '(vs ${d.templateCount} '
+                      '${d.templateCount == 1 ? 'template' : 'templates'})',
+              style: AppTheme.bodySmall,
+              textAlign: TextAlign.center,
+            ),
           ],
           const SizedBox(height: AppTheme.spacingLg),
           SizedBox(
